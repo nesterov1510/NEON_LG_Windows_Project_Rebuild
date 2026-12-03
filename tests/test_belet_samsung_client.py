@@ -166,10 +166,14 @@ def test_bundled_wgt_matches_sources():
 
 def test_neon_embeds_client_in_all_packaging_configs():
     root = Path(__file__).resolve().parents[1]
-    for name in ('build_windows.bat', 'build_windows_81.bat', 'build_linux.sh',
-                 '.github/workflows/build-windows.yml', '.github/workflows/build-windows-81.yml',
-                 '.github/workflows/build-linux.yml'):
+    # The Linux build (local + CI) is implemented once in scripts/build_appimage.sh;
+    # build_linux.sh is a thin wrapper around it.
+    for name in ('build_windows.bat', 'build_windows_81.bat', 'scripts/build_appimage.sh',
+                 '.github/workflows/build-windows.yml', '.github/workflows/build-windows-81.yml'):
         assert 'samsung-belet/BeletSamsungClient-unsigned.wgt' in (root / name).read_text(encoding='utf-8')
+    assert 'scripts/build_appimage.sh' in (
+        root / '.github/workflows/build-linux.yml').read_text(encoding='utf-8')
+    assert 'scripts/build_appimage.sh' in (root / 'build_linux.sh').read_text(encoding='utf-8')
 
 
 def test_bundled_client_installs_signs_and_launches_without_replacing_belet(monkeypatch):

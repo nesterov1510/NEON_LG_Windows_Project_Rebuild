@@ -23,15 +23,34 @@ NEON runs on Linux/Ubuntu as a self-contained **AppImage** (no install needed �
 - **Works on Linux:** Samsung Tizen install/launch (SDB over TCP), Alem TV app generation and install, TV SSH control, all UI features.
 - **Windows-only on Linux:** VPN/Hotspot/ICS controls (OpenVPN engine, `netsh`, WinRT) report a friendly "available in the Windows build" error — use the Windows build for VPN features.
 
+**System runtime (once):** the AppImage bundles Python, all Python packages, PyGObject and
+the GTK/WebKit typelibs, but the GTK 3 / WebKit2GTK shared libraries come from the distro:
+
+```bash
+sudo apt install libgtk-3-0t64 libwebkit2gtk-4.1-0     # Ubuntu 24.04 / 26.04
+sudo apt install libgtk-3-0 libwebkit2gtk-4.1-0        # Ubuntu 22.04, Debian 12+
+```
+
+**Run and verify:**
+
+```bash
+chmod +x NeonLGControl.AppImage
+./NeonLGControl.AppImage                # normal start
+./NeonLGControl.AppImage --self-check   # what is present / what is missing + exact apt command
+./NeonLGControl.AppImage --software-render   # blank/black window on NVIDIA + Wayland
+```
+
 **Build locally:**
 
 ```bash
-./build_linux.sh
-# → dist/NeonLGControl.AppImage
-./dist/NeonLGControl.AppImage
+./scripts/build_appimage.sh             # → dist/NeonLGControl.AppImage (build_linux.sh still works)
+./scripts/build_appimage.sh --strict-check   # fail unless the packaged AppImage passes --self-check
+./run_linux.sh                          # run from source instead (system python3 + PyGObject)
 ```
 
 **Build via GitHub Actions:** open **Actions → Build Linux AppImage → Run workflow** and download the **NeonLGControl-Linux-AppImage** artifact.
+
+Full instructions, dependency table and troubleshooting (blank window, missing WebKit, Wayland, GTK4-only distros): **[docs/linux.md](docs/linux.md)**.
 
 **Alem TV на LG и Samsung:** для смены аккаунта откройте в приложении на ТВ **Настройки → Выйти из аккаунта → Да, выйти**. Клиент отвяжет терминал у оператора и откроет форму входа; выбранный портал сохранится. При ошибке отвязки привязка на ТВ не стирается — выход можно повторить.
 

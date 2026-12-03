@@ -535,14 +535,17 @@ def test_desktop_ui_and_build_scripts_include_hisense_support():
     ):
         assert sym in legacy
 
+    # Linux packaging lives in scripts/build_appimage.sh (build_linux.sh and the
+    # CI workflow delegate to it), so that is the file that must bundle the clients.
     for build_rel in (
-        'build_windows.bat', 'build_windows_81.bat', 'build_linux.sh',
+        'build_windows.bat', 'build_windows_81.bat', 'scripts/build_appimage.sh',
         '.github/workflows/build-windows.yml', '.github/workflows/build-windows-81.yml',
-        '.github/workflows/build-linux.yml',
     ):
         build_txt = (ROOT / build_rel).read_text(encoding='utf-8')
         assert 'belet_samsung_native' in build_txt, f'{build_rel} must bundle belet_samsung_native'
         assert 'belet_vidaa_client' in build_txt, f'{build_rel} must bundle belet_vidaa_client'
+    assert 'scripts/build_appimage.sh' in (
+        ROOT / '.github/workflows/build-linux.yml').read_text(encoding='utf-8')
 
     assert (ROOT / 'assets' / 'vidaa_client.bundle').is_file()
     assert (ROOT / 'belet_vidaa_client' / 'vidaa-shim.js').is_file()
