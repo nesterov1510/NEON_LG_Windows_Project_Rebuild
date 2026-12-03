@@ -184,10 +184,36 @@ class NeonWindow(QMainWindow):
         self._pump_timer.timeout.connect(self._pump)
         self._pump_timer.start(220)
 
-        if win_info['is_windows']:
-            QTimer.singleShot(150, self.refresh_profiles)
-        QTimer.singleShot(200, self.happ_refresh_ui)
-        QTimer.singleShot(250, self.run_diagnostics)
+        self._boot_timers = []
+        self._schedule_boot_timers(win_info['is_windows'])
+
+    def _schedule_boot_timers(self, is_windows):
+        """Queue the deferred startup refreshes as owned single-shot timers.
+
+        They are kept as window children (instead of bare ``QTimer.singleShot``
+        calls) so that ``_cancel_boot_timers`` can stop them on shutdown and so
+        that tests can opt out of time-dependent startup work.
+        """
+        jobs = []
+        if is_windows:
+            jobs.append((150, self.refresh_profiles))
+        jobs.append((200, self.happ_refresh_ui))
+        jobs.append((250, self.run_diagnostics))
+        self._boot_timers = []
+        for delay_ms, slot in jobs:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(slot)
+            timer.start(delay_ms)
+            self._boot_timers.append(timer)
+
+    def _cancel_boot_timers(self):
+        for timer in getattr(self, '_boot_timers', None) or []:
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass
+        self._boot_timers = []
 
     def _load_icon(self):
         ico = QIcon()
@@ -5695,12 +5721,17 @@ class NeonWindow(QMainWindow):
 
     def refresh_profiles(self):
         def done(r):
-            vals = r.get('profiles', [])
+            vals = list(r.get('profiles') or [])
             current = self.profile_combo.currentText() or self.settings.get('last_profile', '')
+            # Keep a manually picked profile even when the rescan does not know
+            # about it yet, so a background refresh never blanks the selection
+            # (and the auth box that depends on it).
+            if current and current not in vals:
+                vals.append(current)
             self.profile_combo.blockSignals(True)
             self.profile_combo.clear()
             self.profile_combo.addItems(vals)
-            if current and current in vals:
+            if current:
                 self.profile_combo.setCurrentText(current)
             self.profile_combo.blockSignals(False)
             self._on_profile_changed(self.profile_combo.currentText())
@@ -6961,6 +6992,7 @@ class NeonWindow(QMainWindow):
                 event.ignore()
                 return
         self._pump_timer.stop()
+        self._cancel_boot_timers()
         self.backdrop._timer.stop()
         try:
             self.api.close()
