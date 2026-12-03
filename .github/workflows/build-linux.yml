@@ -6,7 +6,11 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Pinned on purpose: ubuntu-latest now points at 26.04, whose toolchain
+    # produces binaries that need x86-64-v3 (AVX2). Building on 24.04 keeps the
+    # glibc floor at 2.39 and the CPU baseline conservative, so the AppImage
+    # still starts on Sandy/Ivy Bridge machines (see the qemu check below).
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
@@ -38,6 +42,8 @@ jobs:
           python -V
           /usr/bin/python3 -V || true
           /usr/bin/python3 -c 'import sys, gi; print("system PyGObject", gi.__version__, "for Python", "%d.%d" % sys.version_info[:2])' || true
+          /usr/bin/python3 -c 'import sys; print("_struct builtin:", "_struct" in sys.builtin_module_names)'
+          ls /usr/lib/python3.12/lib-dynload/_struct* 2>/dev/null || echo "no lib-dynload/_struct"
           echo "NOTE: the AppImage is frozen with the interpreter that owns gi (see the build log)."
           pkg-config --modversion webkit2gtk-4.1 2>/dev/null || echo "webkit2gtk-4.1 pkg-config: absent"
           ls /usr/lib/x86_64-linux-gnu/girepository-1.0/ 2>/dev/null | tr '\n' ' ' || true
@@ -70,12 +76,32 @@ jobs:
           code=${PIPESTATUS[0]}
           set -e
           if [ "$code" -ne 0 ]; then
-            # Turn the diagnostics into annotations: job logs are not always
-            # reachable from every environment, annotations always are.
-            if [ -f dist/selfcheck.log ]; then
-              while IFS= read -r line; do echo "::error::self-check: $line"; done < dist/selfcheck.log
-            fi
-            echo "::error::Linux AppImage build failed (exit $code) — see build_linux.log artifact"
+            # One multiline annotation: GitHub exposes only the first ~10
+            # annotations per check run, and job logs are not always reachable.
+            report="$(mktemp)"
+            {
+              echo "== build env =="
+              cat dist/build-env.txt 2>/dev/null || echo "(missing)"
+              echo "== frozen bundle self-check =="
+              cat dist/frozen-selfcheck.log 2>/dev/null || echo "(not reached)"
+              echo "== AppDir self-check =="
+              cat dist/appdir-selfcheck.log 2>/dev/null || echo "(not reached)"
+              echo "== AppImage self-check =="
+              cat dist/selfcheck.log 2>/dev/null || echo "(not reached)"
+              echo "== bundle layout =="
+              ls dist/NeonLGControl 2>/dev/null
+              echo "== _internal =="
+              ls dist/NeonLGControl/_internal 2>/dev/null
+              echo "== stdlib extension modules in bundle =="
+              find dist/NeonLGControl -name '_*.cpython*.so' 2>/dev/null | head -40
+              echo "== bundled libpython =="
+              find dist/NeonLGControl -name 'libpython*' 2>/dev/null
+              echo "== pyinstaller =="
+              python -m PyInstaller --version 2>/dev/null
+              echo "== pyinstaller warnings =="
+              grep -iE 'WARNING|ERROR' build_linux.log 2>/dev/null | head -25
+            } > "$report"
+            echo "::error title=Linux AppImage build failed::$(sed ':a;N;$!ba;s/\n/%0A/g' "$report")"
             exit "$code"
           fi
 
@@ -92,6 +118,40 @@ jobs:
           ls squashfs-root/usr/lib/girepository-1.0/ | tr '\n' ' '
           echo "AppImage structure OK"
 
+      # Users run this on old desktops: MS-7758 / LGA1155 boards have no AVX2, so
+      # an x86-64-v3 build dies with SIGILL ("Недопустимая инструкция") before any
+      # output. Emulate an Ivy Bridge CPU and require --self-check to pass there.
+      - name: Check the bundle on a pre-AVX2 CPU (Ivy Bridge)
+        run: |
+          set -uo pipefail
+          sudo apt-get install -y --no-install-recommends qemu-user >/dev/null 2>&1 || true
+          rm -rf /tmp/appimg_cpu && mkdir -p /tmp/appimg_cpu && cd /tmp/appimg_cpu
+          "$GITHUB_WORKSPACE/dist/NeonLGControl.AppImage" --appimage-extract > /dev/null
+          if ! command -v qemu-x86_64 >/dev/null 2>&1; then
+            echo "::warning::qemu-user is unavailable — CPU baseline not verified"
+            exit 0
+          fi
+          BUNDLE="$PWD/squashfs-root/usr/bin/NeonLGControl"
+          export LD_LIBRARY_PATH="$BUNDLE/_internal:$PWD/squashfs-root/usr/lib"
+          export GI_TYPELIB_PATH="$PWD/squashfs-root/usr/lib/girepository-1.0"
+          set +e
+          qemu-x86_64 -cpu IvyBridge "$BUNDLE/NeonLGControl" --self-check 2>&1 | tee cpu_check.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then
+            while IFS= read -r line; do echo "::error::ivy-bridge: $line"; done < cpu_check.log
+            echo "::error::the bundle does not run on a pre-AVX2 CPU (exit $code) — build it on an older runner"
+            exit "$code"
+          fi
+          echo "Runs on an Ivy Bridge (pre-AVX2) CPU"
+
+      # Same payload without the AppImage runtime: lets users bypass FUSE/exec
+      # problems and tells us whether a failure is in the app or in the runtime.
+      - name: Pack the AppDir as a tarball (fallback for the AppImage runtime)
+        run: |
+          tar -czf dist/NeonLGControl-linux-x86_64.tar.gz -C dist/NeonLGControl.AppDir .
+          ls -lh dist/NeonLGControl-linux-x86_64.tar.gz
+
       - name: Upload packaging logs (diagnostics)
         if: always()
         continue-on-error: true
@@ -101,13 +161,19 @@ jobs:
           path: |
             build_linux.log
             dist/selfcheck.log
+            dist/frozen-selfcheck.log
+            dist/appdir-selfcheck.log
+            dist/appimagetool.log
+            dist/build-env.txt
           if-no-files-found: ignore
 
       - name: Upload Linux AppImage artifact
         uses: actions/upload-artifact@v4
         with:
           name: NeonLGControl-Linux-AppImage
-          path: dist/NeonLGControl.AppImage
+          path: |
+            dist/NeonLGControl.AppImage
+            dist/NeonLGControl-linux-x86_64.tar.gz
           if-no-files-found: error
 
       # Same convention as the Windows workflows: every successful build leaves a
@@ -132,7 +198,9 @@ jobs:
             echo 'Needs GTK 3 + WebKit2GTK from the distribution:'
             echo '`sudo apt install libgtk-3-0t64 libwebkit2gtk-4.1-0` (Ubuntu 24.04 / 26.04).'
           } > "${NOTES_FILE}"
-          gh release create "${RELEASE_TAG}" dist/NeonLGControl.AppImage \
+          gh release create "${RELEASE_TAG}" \
+            dist/NeonLGControl.AppImage \
+            dist/NeonLGControl-linux-x86_64.tar.gz \
             --draft \
             --title "Linux AppImage build ${{ github.run_number }}" \
             --notes-file "${NOTES_FILE}" \

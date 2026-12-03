@@ -39,6 +39,29 @@ NEON / LG webOS Region Console 2.0 — Linux self-check
 Result: OK — NEON can start the WebView UI
 ```
 
+## 1a. Требования к процессору (важно для старых ПК)
+
+AppImage собирается на **Ubuntu 24.04** намеренно: там базовая архитектура — обычный
+x86-64, поэтому сборка запускается и на Sandy/Ivy Bridge (LGA1155, MSI MS-7758 и подобные),
+где нет AVX2/FMA.
+
+Если тот же код собрать на Ubuntu 26.04, toolchain может выдать бинарники с базой
+**x86-64-v3 (AVX2)** — на таком ПК AppImage падает *до* первого вывода:
+
+```
+Недопустимая инструкция (образ памяти сброшен на диск)
+```
+
+В CI это отдельно проверяется: распакованный бандл запускается под
+`qemu-x86_64 -cpu IvyBridge --self-check`, и сборка падает, если он там не стартует.
+Если всё же нужен обход — есть `NeonLGControl-linux-x86_64.tar.gz` (тот же AppDir без
+рантайма AppImage):
+
+```bash
+mkdir neon && tar -xzf NeonLGControl-linux-x86_64.tar.gz -C neon
+./neon/AppRun --self-check
+```
+
 ## 2. Системные зависимости
 
 Внутри AppImage уже лежат: Python-интерпретатор, все Python-пакеты (paramiko,
@@ -123,6 +146,7 @@ sudo apt install python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 libwebkit2
 | Окно есть, содержимое пустое | DMABUF/композитинг | `--software-render`, `GDK_BACKEND=x11` |
 | `Не удалось открыть дисплей` | запуск по SSH без X/Wayland | нужен графический сеанс (`DISPLAY`/`WAYLAND_DISPLAY`) |
 | Долгий запуск на Wayland | инициализация WebKit | нормально на первый запуск |
+| `Недопустимая инструкция (SIGILL)` сразу, без вывода | бинарники собраны под x86-64-v3 (AVX2), а CPU старее | взять сборку с раннера Ubuntu 24.04 / распаковать `.tar.gz` и запустить `AppRun` |
 
 ## 7. Ограничения Linux-версии
 
