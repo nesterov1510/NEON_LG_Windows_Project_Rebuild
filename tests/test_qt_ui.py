@@ -17,6 +17,25 @@ def qt_app():
     yield app
 
 
+# Captured before the autouse fixture below replaces the class attribute, so the
+# boot-timer regression test can still exercise the real implementation.
+_REAL_SCHEDULE_BOOT_TIMERS = NeonWindow._schedule_boot_timers
+
+
+@pytest.fixture(autouse=True)
+def _no_boot_timers(monkeypatch):
+    """Disable NeonWindow's deferred startup refreshes (150-250 ms).
+
+    ``refresh_profiles`` re-reads the profile list and calls
+    ``_on_profile_changed`` for whatever the combo ends up selecting. On slower
+    runners (Windows CI) that one-shot timer fires in the middle of an
+    assertion and silently hides ``vpn_auth_box``, which made the UI tests
+    time-dependent and flaky. These tests drive the same widgets explicitly, so
+    the startup refreshes are simply skipped here.
+    """
+    monkeypatch.setattr(NeonWindow, '_schedule_boot_timers', lambda self, *_a, **_k: None)
+
+
 def test_qt_window_tabs_i18n_and_auth_visibility(qt_app, tmp_path, monkeypatch):
     monkeypatch.setenv('APPDATA', str(tmp_path))
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -905,3 +924,82 @@ def test_samsung_apps_catalog_tab_interactions(qt_app, tmp_path, monkeypatch):
     win.close()
     qt_app.processEvents()
 
+
+
+def test_boot_timers_are_owned_and_cancelled(qt_app, tmp_path, monkeypatch):
+    """Startup refreshes must be cancellable instead of fire-and-forget.
+
+    They used to be bare ``QTimer.singleShot`` calls, so nothing could stop
+    them: a delayed ``refresh_profiles`` could re-populate the profile combo
+    and hide ``vpn_auth_box`` long after the window state was asserted.
+    """
+    monkeypatch.setenv('APPDATA', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(NeonWindow, '_schedule_boot_timers', _REAL_SCHEDULE_BOOT_TIMERS)
+
+    win = NeonWindow(api=Api())
+    timers = list(win._boot_timers)
+    assert len(timers) >= 2
+    assert all(timer.isSingleShot() for timer in timers)
+    assert all(timer.isActive() for timer in timers)
+    # Timers are owned by the window, so Qt tears them down with it.
+    assert all(timer.parent() is win for timer in timers)
+
+    win._cancel_boot_timers()
+    assert win._boot_timers == []
+    assert not any(timer.isActive() for timer in timers)
+
+    win._force_exit = True
+    win.close()
+    qt_app.processEvents()
+
+    # closeEvent() must cancel a freshly scheduled set as well.
+    win2 = NeonWindow(api=Api())
+    pending = list(win2._boot_timers)
+    assert pending and all(timer.isActive() for timer in pending)
+    win2._force_exit = True
+    win2.close()
+    qt_app.processEvents()
+    assert not any(timer.isActive() for timer in pending)
+    assert win2._boot_timers == []
+
+
+def test_refresh_profiles_keeps_manual_selection_and_auth_box(qt_app, tmp_path, monkeypatch):
+    """A background rescan must not blank a manually picked profile.
+
+    ``list_profiles`` can legitimately come back empty (no OpenVPN config dirs,
+    or a non-Windows host); the refresh used to clear the combo in that case,
+    which fired ``_on_profile_changed('')`` and hid ``vpn_auth_box``.
+    """
+    monkeypatch.setenv('APPDATA', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    api = Api()
+    win = NeonWindow(api=api)
+    win.show()
+    win.switch_tab(3)
+    qt_app.processEvents()
+
+    ovpn_auth = tmp_path / 'manual.ovpn'
+    ovpn_auth.write_text('client\nauth-user-pass\n', encoding='utf-8')
+    api.remember_profile(str(ovpn_auth))
+    win.profile_combo.addItem('manual')
+    win.profile_combo.setCurrentText('manual')
+    qt_app.processEvents()
+    assert win.vpn_auth_box.isVisible() is True
+
+    with mock.patch.object(api, 'list_profiles', return_value={'profiles': []}):
+        win.refresh_profiles()
+        deadline = __import__('time').time() + 2.0
+        while __import__('time').time() < deadline:
+            win._pump()
+            qt_app.processEvents()
+            if win.profile_combo.currentText():
+                break
+            __import__('time').sleep(0.01)
+
+    assert win.profile_combo.currentText() == 'manual'
+    assert win.vpn_auth_box.isVisible() is True
+
+    win._force_exit = True
+    win.close()
+    qt_app.processEvents()
