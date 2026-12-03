@@ -10,6 +10,7 @@ import app_linux
 
 
 def test_self_check_flags_missing_runtime(monkeypatch, capsys):
+    monkeypatch.setattr(app_linux, 'probe_webview', lambda: ('available', None))
     monkeypatch.setattr(app_linux, '_probe_gi',
                         lambda: (None, 'ModuleNotFoundError: No module named gi'))
     monkeypatch.setattr(app_linux, 'find_typelib', lambda name: None)
@@ -25,6 +26,9 @@ def test_self_check_flags_missing_runtime(monkeypatch, capsys):
 
 
 def test_self_check_ok_when_runtime_present(monkeypatch, capsys, tmp_path):
+    # pywebview is a Windows/HTML dependency of the launcher only: on hosts that
+    # do not install it (e.g. the Windows 8.1 test job), patch the probe instead.
+    monkeypatch.setattr(app_linux, 'probe_webview', lambda: ('available', None))
     monkeypatch.setattr(app_linux, '_probe_gi', lambda: (object(), None))
     monkeypatch.setattr(app_linux, 'probe_gtk', lambda gi: ('3.0', None))
     monkeypatch.setattr(app_linux, 'probe_webkit', lambda gi: ('WebKit2', '4.1'))
@@ -40,6 +44,7 @@ def test_self_check_ok_when_runtime_present(monkeypatch, capsys, tmp_path):
 
 def test_self_check_reports_gtk4_only_system(monkeypatch, capsys, tmp_path):
     """A GTK4-only distro has no Gtk-3.0 namespace: must be reported, not crash."""
+    monkeypatch.setattr(app_linux, 'probe_webview', lambda: ('available', None))
     monkeypatch.setattr(app_linux, '_probe_gi', lambda: (object(), None))
     monkeypatch.setattr(app_linux, 'probe_gtk',
                         lambda gi: (None, "ValueError: Namespace Gtk not available for version 3.0"))
