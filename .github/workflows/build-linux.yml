@@ -24,7 +24,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1 \
-            libwebkit2gtk-4.1-0 libgtk-3-0 || \
+            libwebkit2gtk-4.1-0 libgtk-3-0 python3-venv || \
           sudo apt-get install -y --no-install-recommends \
             python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.0 libwebkit2gtk-4.0-37
 
@@ -37,7 +37,8 @@ jobs:
         run: |
           python -V
           /usr/bin/python3 -V || true
-          /usr/bin/python3 -c 'import gi; print("system PyGObject", gi.__version__)' || true
+          /usr/bin/python3 -c 'import sys, gi; print("system PyGObject", gi.__version__, "for Python", "%d.%d" % sys.version_info[:2])' || true
+          echo "NOTE: the AppImage is frozen with the interpreter that owns gi (see the build log)."
           pkg-config --modversion webkit2gtk-4.1 2>/dev/null || echo "webkit2gtk-4.1 pkg-config: absent"
           ls /usr/lib/x86_64-linux-gnu/girepository-1.0/ 2>/dev/null | tr '\n' ' ' || true
 
@@ -65,7 +66,7 @@ jobs:
       - name: Build AppImage (PyInstaller + AppDir + appimagetool)
         run: |
           set +e
-          ./scripts/build_appimage.sh --skip-deps --strict-check 2>&1 | tee build_linux.log
+          ./scripts/build_appimage.sh --strict-check 2>&1 | tee build_linux.log
           code=${PIPESTATUS[0]}
           set -e
           if [ "$code" -ne 0 ]; then
