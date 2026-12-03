@@ -108,6 +108,38 @@ log "[3/8] Build the application bundle (PyInstaller)"
 info "frozen with: $("$BUILD_PY" -c 'import sys; print(sys.executable, sys.version.split()[0])')"
 info "stdlib: $("$BUILD_PY" -c 'import sysconfig; print(sysconfig.get_paths()["platstdlib"])')"
 
+# PyInstaller leaves out C extensions it believes are built into the interpreter.
+# On Debian/Ubuntu most of them live in lib-dynload, and a frozen interpreter
+# that lacks e.g. _struct dies with "No module named '_struct'" — so make sure
+# every stdlib extension module of the frozen interpreter is present.
+INTERNAL_DIR="$DIST/$APP_NAME/_internal"
+[ -d "$INTERNAL_DIR" ] || INTERNAL_DIR="$DIST/$APP_NAME"
+STDLIB_DYNLOAD="$("$BUILD_PY" -c 'import sysconfig, os; print(os.path.join(sysconfig.get_paths()["platstdlib"], "lib-dynload"))')"
+COPIED_EXT=0
+if [ -d "$STDLIB_DYNLOAD" ]; then
+    for so in "$STDLIB_DYNLOAD"/*.so; do
+        [ -e "$so" ] || continue
+        base="$(basename "$so")"
+        if [ ! -e "$INTERNAL_DIR/$base" ]; then
+            cp -f "$so" "$INTERNAL_DIR/$base"
+            COPIED_EXT=$((COPIED_EXT + 1))
+        fi
+    done
+fi
+info "stdlib extension modules added from $STDLIB_DYNLOAD: $COPIED_EXT"
+
+# Facts for CI diagnostics (the job log is not always reachable).
+{
+    echo "executable: $("$BUILD_PY" -c 'import sys; print(sys.executable)')"
+    echo "version: $("$BUILD_PY" -c 'import sys; print(sys.version.split()[0])')"
+    echo "buildin _*: $("$BUILD_PY" -c 'import sys; print(" ".join(sorted(m for m in sys.builtin_module_names if m.startswith("_"))))')"
+    echo "platstdlib: $("$BUILD_PY" -c 'import sysconfig; print(sysconfig.get_paths()["platstdlib"])')"
+    echo "lib-dynload: $STDLIB_DYNLOAD"
+    echo "dynload _struct: $(ls "$STDLIB_DYNLOAD"/_struct* 2>/dev/null | tr '\n' ' ')"
+    echo "bundle _struct: $(ls "$INTERNAL_DIR"/_struct* 2>/dev/null | tr '\n' ' ')"
+} > "$DIST/build-env.txt"
+sed -n '1,10p' "$DIST/build-env.txt" | sed 's/^/    /' || true
+
 # Smoke-test the raw bundle before packaging: if this fails, the problem is in
 # the freeze (missing extension/stdlib), not in the AppImage layer.
 log "[3b/9] Smoke-test the frozen bundle"

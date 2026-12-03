@@ -91,6 +91,9 @@ jobs:
             echo "::error::_struct builtin(usr): $(/usr/bin/python3 -c 'import sys; print("_struct" in sys.builtin_module_names)')"
             echo "::error::lib-dynload: $(ls /usr/lib/python3.12/lib-dynload/ 2>/dev/null | tr '\n' ' ')"
             echo "::error::pyinstaller warnings: $(grep -iE 'WARNING: (Hidden import|lib)|ERROR' build_linux.log 2>/dev/null | head -15 | tr '\n' '; ')"
+            if [ -f dist/build-env.txt ]; then
+              while IFS= read -r line; do echo "::error::build-env: $line"; done < dist/build-env.txt
+            fi
             echo "::error::Linux AppImage build failed (exit $code) — see build_linux.log artifact"
             exit "$code"
           fi
@@ -154,6 +157,7 @@ jobs:
             dist/frozen-selfcheck.log
             dist/appdir-selfcheck.log
             dist/appimagetool.log
+            dist/build-env.txt
           if-no-files-found: ignore
 
       - name: Upload Linux AppImage artifact
