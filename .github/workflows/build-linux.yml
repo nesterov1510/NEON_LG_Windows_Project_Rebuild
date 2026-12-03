@@ -8,7 +8,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -109,3 +109,31 @@ jobs:
           name: NeonLGControl-Linux-AppImage
           path: dist/NeonLGControl.AppImage
           if-no-files-found: error
+
+      # Same convention as the Windows workflows: every successful build leaves a
+      # draft release, so the AppImage has a stable download URL and a history.
+      - name: Publish AppImage as a draft release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="linux-appimage-${GITHUB_RUN_ID}"
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "Linux AppImage built from commit ${GITHUB_SHA}."
+            echo
+            echo 'Run:'
+            echo '```'
+            echo 'chmod +x NeonLGControl.AppImage'
+            echo './NeonLGControl.AppImage --self-check   # verify the GTK/WebKit runtime'
+            echo './NeonLGControl.AppImage'
+            echo '```'
+            echo
+            echo 'Needs GTK 3 + WebKit2GTK from the distribution:'
+            echo '`sudo apt install libgtk-3-0t64 libwebkit2gtk-4.1-0` (Ubuntu 24.04 / 26.04).'
+          } > "${NOTES_FILE}"
+          gh release create "${RELEASE_TAG}" dist/NeonLGControl.AppImage \
+            --draft \
+            --title "Linux AppImage build ${{ github.run_number }}" \
+            --notes-file "${NOTES_FILE}" \
+            --repo "${GITHUB_REPOSITORY}"
