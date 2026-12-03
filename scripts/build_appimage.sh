@@ -148,6 +148,23 @@ info "stdlib extension modules added from $STDLIB_DYNLOAD: $COPIED_EXT"
 } > "$DIST/build-env.txt"
 sed -n '1,10p' "$DIST/build-env.txt" | sed 's/^/    /' || true
 
+INTERNAL_DIR="$DIST/$APP_NAME/_internal"
+[ -d "$INTERNAL_DIR" ] || INTERNAL_DIR="$DIST/$APP_NAME"
+if [ -d "$INTERNAL_DIR/gi" ] && compgen -G "$INTERNAL_DIR/gi/_gi*.so" >/dev/null; then
+    info "PyGObject bundled by PyInstaller"
+elif [ -z "${GI_PY:-}" ]; then
+    warn "PyGObject is not bundled and not available — the target needs python3-gi"
+else
+    GI_DIR="$("$GI_PY" -c 'import gi, os; print(os.path.dirname(gi.__file__))')"
+    rm -rf "$INTERNAL_DIR/gi"
+    cp -a "$GI_DIR" "$INTERNAL_DIR/gi"
+    if compgen -G "$INTERNAL_DIR/gi/_gi*.so" >/dev/null; then
+        info "PyGObject copied from $GI_DIR (ABI cp${BUILD_PY_VERSION/./})"
+    else
+        warn "gi copied without the _gi extension — target needs python3-gi"
+    fi
+fi
+
 # Smoke-test the raw bundle before packaging: if this fails, the problem is in
 # the freeze (missing extension/stdlib), not in the AppImage layer.
 log "[3b/9] Smoke-test the frozen bundle"
@@ -176,26 +193,14 @@ cp -a "$BUNDLE" "$APP_DIR/usr/bin/$APP_NAME"
 cp "assets/neon.png" "$APP_DIR/${APP_NAME}.png"
 cp "assets/neon.png" "$APP_DIR/usr/share/icons/hicolor/256x256/apps/${APP_NAME}.png"
 
-# --- 5/8 PyGObject + typelibs ---------------------------------------------
-log "[5/9] Verify bundled PyGObject and add typelibs"
+# --- 5/9 typelibs ----------------------------------------------------------
+log "[5/9] Add typelibs to the AppDir"
 INTERNAL="$APP_DIR/usr/bin/$APP_NAME/_internal"
 [ -d "$INTERNAL" ] || INTERNAL="$APP_DIR/usr/bin/$APP_NAME"
-
-if [ -d "$INTERNAL/gi" ] && compgen -G "$INTERNAL/gi/_gi*.so" >/dev/null; then
-    info "PyGObject bundled by PyInstaller: $(basename "$INTERNAL")/gi"
+if [ -d "$INTERNAL/gi" ]; then
+    info "bundled gi: $INTERNAL/gi"
 else
-    if [ -z "${GI_PY:-}" ]; then
-        warn "PyGObject is not bundled and not available — the target needs python3-gi"
-    else
-        GI_DIR="$("$GI_PY" -c 'import gi, os; print(os.path.dirname(gi.__file__))')"
-        rm -rf "$INTERNAL/gi"
-        cp -a "$GI_DIR" "$INTERNAL/gi"
-        if compgen -G "$INTERNAL/gi/_gi*.so" >/dev/null; then
-            info "PyGObject copied from $GI_DIR (same interpreter, ABI-compatible)"
-        else
-            warn "gi copied without the _gi extension — target needs python3-gi"
-        fi
-    fi
+    warn "no gi inside the AppDir — the target needs python3-gi"
 fi
 
 TYPELIB_DIRS="/usr/lib/girepository-1.0 /usr/lib64/girepository-1.0 /usr/local/lib/girepository-1.0"
