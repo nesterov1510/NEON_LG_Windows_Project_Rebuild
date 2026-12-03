@@ -76,6 +76,15 @@ def _probe_gi():
     return gi, None
 
 
+def probe_webview():
+    """Import pywebview (the GUI layer) and report why it failed, if it did."""
+    try:
+        import webview  # noqa: F401
+    except Exception as exc:
+        return None, f'{type(exc).__name__}: {exc}'
+    return 'available', None
+
+
 def find_runtime_library(*names):
     """Return the first SONAME found by the dynamic loader (via ldconfig/gcc)."""
     import ctypes.util
@@ -149,11 +158,8 @@ def collect_diagnostics():
     webkit_lib = find_runtime_library('webkit2gtk-4.1', 'webkit2gtk-4.0')
     rows.append(('libwebkit2gtk runtime', webkit_lib or 'not found', bool(webkit_lib)))
 
-    try:
-        import webview  # noqa: F401
-        rows.append(('pywebview', 'available', True))
-    except Exception as exc:
-        rows.append(('pywebview', f'missing ({type(exc).__name__}: {exc})', False))
+    webview_status, webview_error = probe_webview()
+    rows.append(('pywebview', webview_status or f'missing ({webview_error})', bool(webview_status)))
 
     from core import resource
     try:
