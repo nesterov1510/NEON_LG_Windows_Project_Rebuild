@@ -94,6 +94,9 @@ log "[3/8] Build the application bundle (PyInstaller)"
     --add-data "belet_vidaa_client:belet_vidaa_client" \
     --hidden-import webview.platforms.gtk \
     --hidden-import gi \
+    --hidden-import _struct \
+    --hidden-import _ctypes \
+    --hidden-import zlib \
     --collect-submodules webview \
     --collect-data webview \
     --exclude-module PyQt5 \
