@@ -11,3 +11,7 @@ dist/
 /assets/vless/xray.exe
 /assets/vless/geoip.dat
 /assets/vless/geosite.dat
+
+# PyInstaller / AppImage build leftovers
+*.spec
+.venv-linux/
