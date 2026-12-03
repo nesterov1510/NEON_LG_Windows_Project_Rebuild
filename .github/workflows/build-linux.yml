@@ -76,25 +76,32 @@ jobs:
           code=${PIPESTATUS[0]}
           set -e
           if [ "$code" -ne 0 ]; then
-            # Turn the diagnostics into annotations: job logs are not always
-            # reachable from every environment, annotations always are.
-            for log in dist/frozen-selfcheck.log dist/appdir-selfcheck.log dist/selfcheck.log; do
-              [ -f "$log" ] || continue
-              while IFS= read -r line; do echo "::error::$(basename "$log"): $line"; done < "$log"
-            done
-            echo "::error::bundle layout: $(ls dist/NeonLGControl 2>/dev/null | tr '\n' ' ')"
-            echo "::error::_internal: $(ls dist/NeonLGControl/_internal 2>/dev/null | tr '\n' ' ')"
-            echo "::error::stdlib extensions: $(find dist/NeonLGControl -maxdepth 2 -name '_*.so' 2>/dev/null | tr '\n' ' ')"
-            echo "::error::struct/ctypes/zlib: $(find dist/NeonLGControl -name '_struct*' -o -name '_ctypes*' -o -name 'zlib*' 2>/dev/null | tr '\n' ' ')"
-            echo "::error::libpython: $(find dist/NeonLGControl -name 'libpython*' 2>/dev/null | tr '\n' ' ')"
-            echo "::error::pyinstaller: $(python -m PyInstaller --version 2>/dev/null) / $(/usr/bin/python3 -c 'import sys; print(sys.version.split()[0])')"
-            echo "::error::_struct builtin(usr): $(/usr/bin/python3 -c 'import sys; print("_struct" in sys.builtin_module_names)')"
-            echo "::error::lib-dynload: $(ls /usr/lib/python3.12/lib-dynload/ 2>/dev/null | tr '\n' ' ')"
-            echo "::error::pyinstaller warnings: $(grep -iE 'WARNING: (Hidden import|lib)|ERROR' build_linux.log 2>/dev/null | head -15 | tr '\n' '; ')"
-            if [ -f dist/build-env.txt ]; then
-              while IFS= read -r line; do echo "::error::build-env: $line"; done < dist/build-env.txt
-            fi
-            echo "::error::Linux AppImage build failed (exit $code) — see build_linux.log artifact"
+            # One multiline annotation: GitHub exposes only the first ~10
+            # annotations per check run, and job logs are not always reachable.
+            report="$(mktemp)"
+            {
+              echo "== build env =="
+              cat dist/build-env.txt 2>/dev/null || echo "(missing)"
+              echo "== frozen bundle self-check =="
+              cat dist/frozen-selfcheck.log 2>/dev/null || echo "(not reached)"
+              echo "== AppDir self-check =="
+              cat dist/appdir-selfcheck.log 2>/dev/null || echo "(not reached)"
+              echo "== AppImage self-check =="
+              cat dist/selfcheck.log 2>/dev/null || echo "(not reached)"
+              echo "== bundle layout =="
+              ls dist/NeonLGControl 2>/dev/null
+              echo "== _internal =="
+              ls dist/NeonLGControl/_internal 2>/dev/null
+              echo "== stdlib extension modules in bundle =="
+              find dist/NeonLGControl -name '_*.cpython*.so' 2>/dev/null | head -40
+              echo "== bundled libpython =="
+              find dist/NeonLGControl -name 'libpython*' 2>/dev/null
+              echo "== pyinstaller =="
+              python -m PyInstaller --version 2>/dev/null
+              echo "== pyinstaller warnings =="
+              grep -iE 'WARNING|ERROR' build_linux.log 2>/dev/null | head -25
+            } > "$report"
+            echo "::error title=Linux AppImage build failed::$(sed ':a;N;$!ba;s/\n/%0A/g' "$report")"
             exit "$code"
           fi
 

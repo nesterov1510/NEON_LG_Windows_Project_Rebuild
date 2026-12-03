@@ -46,44 +46,52 @@ log() { printf '\n==> %s\n' "$*"; }
 warn() { printf '    ! %s\n' "$*" >&2; }
 info() { printf '    %s\n' "$*"; }
 
-# --- 1/8 choose the build interpreter -------------------------------------
-log "[1/8] Select the build Python (must own PyGObject)"
-BASE_PY=""
-for candidate in "$PY" /usr/bin/python3 /usr/local/bin/python3 python3; do
+# --- 1/9 choose interpreter + a matching PyGObject ------------------------
+log "[1/9] Select the build Python and a matching PyGObject"
+BUILD_PY_VERSION="$("$PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+info "build interpreter: $PY ($("$PY" -c 'import sys; print(sys.version.split()[0])'), ABI cp${BUILD_PY_VERSION/./})"
+
+# PyGObject is a C extension: it must come from a CPython with the same ABI as
+# the one we freeze. It does not have to be *the same* interpreter, so the
+# bundle can be frozen with a self-contained CPython while borrowing the
+# distribution's gi (whose ABI tag is cp3XX, identical for every 3.XX patch).
+GI_PY=""
+for candidate in /usr/bin/python3 /usr/local/bin/python3 "$PY" python3; do
     command -v "$candidate" >/dev/null 2>&1 || continue
-    if "$candidate" -c 'import gi' >/dev/null 2>&1; then
-        BASE_PY="$candidate"
+    "$candidate" -c 'import gi' >/dev/null 2>&1 || continue
+    cand_ver="$("$candidate" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+    if [ "$cand_ver" = "$BUILD_PY_VERSION" ]; then
+        GI_PY="$candidate"
         break
     fi
+    warn "PyGObject found for Python $cand_ver, build uses $BUILD_PY_VERSION — ABI would not match"
 done
-if [ -n "$BASE_PY" ]; then
-    info "PyGObject-capable interpreter: $BASE_PY ($("$BASE_PY" -c 'import sys; print("Python %d.%d.%d" % sys.version_info[:3])'))"
-    info "PyGObject: $("$BASE_PY" -c 'import gi; print(gi.__version__)')"
+if [ -n "$GI_PY" ]; then
+    info "PyGObject: $GI_PY ($("$GI_PY" -c 'import gi; print(gi.__version__)'))"
 else
-    BASE_PY="$PY"
-    warn "No interpreter with PyGObject found — the AppImage will require python3-gi on the target"
-    warn "Install it here with: sudo apt install python3-gi gir1.2-webkit2-4.1"
+    warn "No PyGObject with a matching ABI — the AppImage will need python3-gi on the target"
+    warn "Install one with: sudo apt install python3-gi gir1.2-webkit2-4.1"
 fi
 
-# --- 2/8 dependencies ------------------------------------------------------
-log "[2/8] Install Python dependencies"
+# --- 2/9 dependencies ------------------------------------------------------
+log "[2/9] Install Python dependencies"
 if [ "$SKIP_DEPS" -eq 1 ]; then
-    BUILD_PY="$BASE_PY"
-    info "Skipping install (--skip-deps), using $BUILD_PY"
+    info "Skipping install (--skip-deps), using $PY"
 else
     rm -rf "$BUILD_VENV"
-    if ! "$BASE_PY" -m venv --system-site-packages "$BUILD_VENV"; then
-        warn "Could not create a virtualenv with $BASE_PY (install python3-venv)"
+    if ! "$PY" -m venv --system-site-packages "$BUILD_VENV"; then
+        warn "Could not create a virtualenv with $PY (install python3-venv)"
         exit 1
     fi
-    BUILD_PY="$BUILD_VENV/bin/python"
-    "$BUILD_PY" -m pip install --upgrade pip
-    "$BUILD_PY" -m pip install -r requirements.txt pyinstaller
-    "$BUILD_PY" -c 'import gi' && info "gi is visible inside the build venv"
+    "$BUILD_VENV/bin/python" -m pip install --upgrade pip
+    "$BUILD_VENV/bin/python" -m pip install -r requirements.txt pyinstaller
+    PY="$BUILD_VENV/bin/python"
 fi
+BUILD_PY="$PY"
+[ -x "$BUILD_VENV/bin/python" ] && BUILD_PY="$BUILD_VENV/bin/python"
 
 # --- 3/8 PyInstaller bundle ------------------------------------------------
-log "[3/8] Build the application bundle (PyInstaller)"
+log "[3/9] Build the application bundle (PyInstaller)"
 "$BUILD_PY" -m PyInstaller --noconfirm --clean --windowed --name "$APP_NAME" \
     --icon "assets/neon.png" \
     --add-data "ui.html:." \
@@ -158,7 +166,7 @@ if [ "$FROZEN_CHECK" -ne 0 ]; then
 fi
 
 # --- 4/8 AppDir skeleton ---------------------------------------------------
-log "[4/8] Assemble the AppDir"
+log "[4/9] Assemble the AppDir"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/usr/bin" \
          "$APP_DIR/usr/lib/girepository-1.0" \
@@ -169,17 +177,17 @@ cp "assets/neon.png" "$APP_DIR/${APP_NAME}.png"
 cp "assets/neon.png" "$APP_DIR/usr/share/icons/hicolor/256x256/apps/${APP_NAME}.png"
 
 # --- 5/8 PyGObject + typelibs ---------------------------------------------
-log "[5/8] Verify bundled PyGObject and add typelibs"
+log "[5/9] Verify bundled PyGObject and add typelibs"
 INTERNAL="$APP_DIR/usr/bin/$APP_NAME/_internal"
 [ -d "$INTERNAL" ] || INTERNAL="$APP_DIR/usr/bin/$APP_NAME"
 
 if [ -d "$INTERNAL/gi" ] && compgen -G "$INTERNAL/gi/_gi*.so" >/dev/null; then
     info "PyGObject bundled by PyInstaller: $(basename "$INTERNAL")/gi"
 else
-    if [ -z "${BASE_PY:-}" ] || ! "$BASE_PY" -c 'import gi' >/dev/null 2>&1; then
+    if [ -z "${GI_PY:-}" ]; then
         warn "PyGObject is not bundled and not available — the target needs python3-gi"
     else
-        GI_DIR="$("$BASE_PY" -c 'import gi, os; print(os.path.dirname(gi.__file__))')"
+        GI_DIR="$("$GI_PY" -c 'import gi, os; print(os.path.dirname(gi.__file__))')"
         rm -rf "$INTERNAL/gi"
         cp -a "$GI_DIR" "$INTERNAL/gi"
         if compgen -G "$INTERNAL/gi/_gi*.so" >/dev/null; then
@@ -213,7 +221,7 @@ if [ "$BUNDLED_TYPELIBS" -eq 0 ]; then
 fi
 
 # --- 6/8 launcher + desktop entry ----------------------------------------
-log "[6/8] Write AppRun and the desktop entry"
+log "[6/9] Write AppRun and the desktop entry"
 cat > "$APP_DIR/${APP_NAME}.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -268,11 +276,11 @@ fi
 
 # --- 7/8 AppImage ---------------------------------------------------------
 if [ "$MAKE_APPIMAGE" -eq 0 ]; then
-    log "[7/8] Skipping AppImage packaging (--no-appimage); AppDir is at $APP_DIR"
+    log "[7/9] Skipping AppImage packaging (--no-appimage); AppDir is at $APP_DIR"
     exit 0
 fi
 
-log "[7/8] Package the AppImage"
+log "[7/9] Package the AppImage"
 TOOL_DIR="$(mktemp -d)"
 AI_TOOL="$TOOL_DIR/appimagetool.AppImage"
 case "$ARCH" in
@@ -326,7 +334,7 @@ fi
 chmod +x "$APPIMAGE"
 
 # --- 8/8 verify -----------------------------------------------------------
-log "[8/8] Verify the packaged AppImage"
+log "[8/9] Verify the packaged AppImage"
 set +e
 "$APPIMAGE" --appimage-extract-and-run --self-check > "$DIST/selfcheck.log" 2>&1
 SELFCHECK=$?
