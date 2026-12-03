@@ -42,6 +42,8 @@ jobs:
           python -V
           /usr/bin/python3 -V || true
           /usr/bin/python3 -c 'import sys, gi; print("system PyGObject", gi.__version__, "for Python", "%d.%d" % sys.version_info[:2])' || true
+          /usr/bin/python3 -c 'import sys; print("_struct builtin:", "_struct" in sys.builtin_module_names)'
+          ls /usr/lib/python3.12/lib-dynload/_struct* 2>/dev/null || echo "no lib-dynload/_struct"
           echo "NOTE: the AppImage is frozen with the interpreter that owns gi (see the build log)."
           pkg-config --modversion webkit2gtk-4.1 2>/dev/null || echo "webkit2gtk-4.1 pkg-config: absent"
           ls /usr/lib/x86_64-linux-gnu/girepository-1.0/ 2>/dev/null | tr '\n' ' ' || true
@@ -76,9 +78,14 @@ jobs:
           if [ "$code" -ne 0 ]; then
             # Turn the diagnostics into annotations: job logs are not always
             # reachable from every environment, annotations always are.
-            if [ -f dist/selfcheck.log ]; then
-              while IFS= read -r line; do echo "::error::self-check: $line"; done < dist/selfcheck.log
-            fi
+            for log in dist/frozen-selfcheck.log dist/appdir-selfcheck.log dist/selfcheck.log; do
+              [ -f "$log" ] || continue
+              while IFS= read -r line; do echo "::error::$(basename "$log"): $line"; done < "$log"
+            done
+            echo "::error::bundle layout: $(ls dist/NeonLGControl 2>/dev/null | tr '\n' ' ')"
+            echo "::error::_internal (first 40): $(ls dist/NeonLGControl/_internal 2>/dev/null | head -40 | tr '\n' ' ')"
+            echo "::error::extension modules: $(find dist/NeonLGControl -maxdepth 3 -name '*.so' 2>/dev/null | head -10 | tr '\n' ' ')"
+            echo "::error::libpython: $(find dist/NeonLGControl -name 'libpython*' 2>/dev/null | tr '\n' ' ')"
             echo "::error::Linux AppImage build failed (exit $code) — see build_linux.log artifact"
             exit "$code"
           fi
@@ -139,6 +146,9 @@ jobs:
           path: |
             build_linux.log
             dist/selfcheck.log
+            dist/frozen-selfcheck.log
+            dist/appdir-selfcheck.log
+            dist/appimagetool.log
           if-no-files-found: ignore
 
       - name: Upload Linux AppImage artifact

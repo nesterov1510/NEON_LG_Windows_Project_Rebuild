@@ -102,6 +102,26 @@ log "[3/8] Build the application bundle (PyInstaller)"
     --exclude-module tkinter \
     app_linux.py
 
+info "frozen with: $("$BUILD_PY" -c 'import sys; print(sys.executable, sys.version.split()[0])')"
+info "stdlib: $("$BUILD_PY" -c 'import sysconfig; print(sysconfig.get_paths()["platstdlib"])')"
+
+# Smoke-test the raw bundle before packaging: if this fails, the problem is in
+# the freeze (missing extension/stdlib), not in the AppImage layer.
+log "[3b/9] Smoke-test the frozen bundle"
+set +e
+"$BUNDLE/$APP_NAME" --self-check > "$DIST/frozen-selfcheck.log" 2>&1
+FROZEN_CHECK=$?
+set -e
+sed -n '1,40p' "$DIST/frozen-selfcheck.log" || true
+if [ "$FROZEN_CHECK" -ne 0 ]; then
+    warn "The frozen bundle does not start on the build host (exit $FROZEN_CHECK)"
+    warn "Missing extensions: $(find "$BUNDLE" -name '_struct*' -o -name '_ctypes*' | head -3 | tr '\n' ' ')"
+    if [ "$STRICT" -eq 1 ]; then
+        warn "Failing the build because of --strict-check"
+        exit 1
+    fi
+fi
+
 # --- 4/8 AppDir skeleton ---------------------------------------------------
 log "[4/8] Assemble the AppDir"
 rm -rf "$APP_DIR"
@@ -193,6 +213,23 @@ fi
 exec "$BUNDLE/NeonLGControl" "$@"
 EOF
 chmod +x "$APP_DIR/AppRun"
+
+# Smoke-test through AppRun: this is the exact environment the AppImage uses
+# (bundled typelibs, LD_LIBRARY_PATH). A failure here means the launcher
+# environment is wrong, not PyInstaller and not appimagetool.
+log "[6b/9] Smoke-test the AppDir through AppRun"
+set +e
+"$APP_DIR/AppRun" --self-check > "$DIST/appdir-selfcheck.log" 2>&1
+APPDIR_CHECK=$?
+set -e
+sed -n '1,40p' "$DIST/appdir-selfcheck.log" || true
+if [ "$APPDIR_CHECK" -ne 0 ]; then
+    warn "AppRun cannot start the UI stack on the build host (exit $APPDIR_CHECK)"
+    if [ "$STRICT" -eq 1 ]; then
+        warn "Failing the build because of --strict-check"
+        exit 1
+    fi
+fi
 
 # --- 7/8 AppImage ---------------------------------------------------------
 if [ "$MAKE_APPIMAGE" -eq 0 ]; then
