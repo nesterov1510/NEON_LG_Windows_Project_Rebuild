@@ -92,6 +92,17 @@ BUILD_PY="$PY"
 
 # --- 3/8 PyInstaller bundle ------------------------------------------------
 log "[3/9] Build the application bundle (PyInstaller)"
+GI_SITE_DIR=""
+if [ -n "${GI_PY:-}" ]; then
+    GI_SITE_DIR="$("$GI_PY" -c 'import gi, os; print(os.path.dirname(os.path.dirname(os.path.abspath(gi.__file__))))')"
+    info "PyGObject site dir for analysis: $GI_SITE_DIR"
+fi
+# Exposing the distro's gi to the analyser makes PyInstaller follow
+# gi -> gi.repository -> helper modules (optparse, ctypes.util, ...) instead of
+# shipping a hand-copied package that misses its stdlib imports.
+if [ -n "$GI_SITE_DIR" ]; then
+    export PYTHONPATH="$GI_SITE_DIR${PYTHONPATH:+:$PYTHONPATH}"
+fi
 "$BUILD_PY" -m PyInstaller --noconfirm --clean --windowed --name "$APP_NAME" \
     --icon "assets/neon.png" \
     --add-data "ui.html:." \
@@ -102,6 +113,14 @@ log "[3/9] Build the application bundle (PyInstaller)"
     --add-data "belet_vidaa_client:belet_vidaa_client" \
     --hidden-import webview.platforms.gtk \
     --hidden-import gi \
+    --hidden-import gi.repository \
+    --hidden-import gi.repository.GLib \
+    --hidden-import gi.repository.GObject \
+    --hidden-import gi.repository.Gtk \
+    --hidden-import gi.repository.Gdk \
+    --hidden-import gi.repository.WebKit2 \
+    --hidden-import gi.repository.Soup \
+    --hidden-import optparse \
     --hidden-import _struct \
     --hidden-import _ctypes \
     --hidden-import zlib \
@@ -113,6 +132,7 @@ log "[3/9] Build the application bundle (PyInstaller)"
     --exclude-module tkinter \
     app_linux.py
 
+unset PYTHONPATH || true
 info "frozen with: $("$BUILD_PY" -c 'import sys; print(sys.executable, sys.version.split()[0])')"
 info "stdlib: $("$BUILD_PY" -c 'import sysconfig; print(sysconfig.get_paths()["platstdlib"])')"
 
