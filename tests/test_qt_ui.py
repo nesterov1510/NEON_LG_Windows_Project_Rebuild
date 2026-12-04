@@ -1027,7 +1027,7 @@ def test_android_tv_adb_page(qt_app, tmp_path, monkeypatch):
             qt_app.processEvents()
         qt_app.processEvents()
 
-    connected = {'connected': True, 'model': 'MiTV-AYFR0', 'manufacturer': 'Xiaomi',
+    connected = {'ok': True, 'connected': True, 'model': 'MiTV-AYFR0', 'manufacturer': 'Xiaomi',
                  'android': '9', 'sdk': '28', 'abi': 'armeabi-v7a', 'host': '192.168.1.61:5555'}
 
     assert win.stack.count() == 8

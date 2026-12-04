@@ -3288,7 +3288,7 @@ class NeonWindow(QMainWindow):
     def _adb_connect_done(self, result):
         if not isinstance(result, dict):
             return
-        if result.get('ok'):
+        if result.get('ok') or result.get('connected'):
             self.and_connected = True
             self._adb_render_status(result)
             try:
