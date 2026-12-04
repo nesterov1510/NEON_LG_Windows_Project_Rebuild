@@ -1171,6 +1171,45 @@ QPushButton#DangerBtn:disabled {
     border: 1px solid #381e24;
 }
 
+/* Accent: a second, quieter call to action next to PrimaryBtn (e.g. "install and
+   launch"). It used to have no rule at all, so those buttons fell back to the
+   stock Qt look and stood out as unstyled. */
+QPushButton#AccentBtn {
+    background-color: rgba(22, 55, 41, 225);
+    color: #b9ffd8;
+    border: 1px solid #2f7a5c;
+    border-radius: 9px;
+    min-height: 36px;
+    padding: 0 10px;
+    font-size: 12px;
+    font-weight: 700;
+}
+QPushButton#AccentBtn:hover {
+    background-color: #1d4534;
+    border: 1px solid #45e394;
+    color: #e9fff4;
+}
+QPushButton#AccentBtn:pressed {
+    background-color: #163527;
+}
+QPushButton#AccentBtn:disabled {
+    background-color: #121a17;
+    color: #48604f;
+    border: 1px solid #1e2a24;
+}
+
+QProgressBar {
+    background-color: #0d161b;
+    border: 1px solid #1e2f39;
+    border-radius: 4px;
+    min-height: 8px;
+    max-height: 8px;
+}
+QProgressBar::chunk {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #22d68a, stop:1 #72ffab);
+    border-radius: 3px;
+}
+
 QPushButton#MiniBtn {
     background-color: #131e25;
     color: #97aeb9;

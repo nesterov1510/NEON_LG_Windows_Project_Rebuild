@@ -1131,3 +1131,19 @@ def test_android_tv_adb_page(qt_app, tmp_path, monkeypatch):
         pump_until_idle()
     assert win.and_connected is False
     win.close()
+
+
+def test_every_button_in_the_window_is_styled(qt_app, tmp_path, monkeypatch):
+    """Every QPushButton carries a NEON style: an unknown objectName means the
+    stock Qt look leaks into the dark-glass UI (that is how AccentBtn shipped)."""
+    monkeypatch.setenv('APPDATA', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    win = NeonWindow(api=Api())
+    stylesheet = win.styleSheet()
+    unstyled = []
+    for button in win.findChildren(QtWidgets.QPushButton):
+        name = button.objectName()
+        if not name or ('QPushButton#' + name) not in stylesheet:
+            unstyled.append((name or '<none>', button.text()))
+    assert not unstyled, 'buttons without a stylesheet rule: %s' % unstyled[:10]
+    win.close()
