@@ -211,6 +211,16 @@ def test_package_listing_uninstall_launch_shell_and_reboot(api, fake_client):
     assert api.adb_shell('')['ok'] is False
 
 
+def test_package_arguments_are_validated(api, fake_client):
+    api.adb_connect('192.168.1.50')
+    client = FakeClient.instances[-1]
+    for bogus in ('com.example.one; reboot', '$(reboot)', '../etc/passwd', 'com..example'):
+        assert api.adb_uninstall(bogus)['ok'] is False
+        assert api.adb_launch(bogus)['ok'] is False
+    assert not [call for call in client.calls if call[0] in ('uninstall', 'launch')]
+    assert api.adb_uninstall('com.example.one')['ok'] is True
+
+
 def test_disconnect_closes_the_transport(api, fake_client):
     api.adb_connect('192.168.1.50')
     client = FakeClient.instances[-1]

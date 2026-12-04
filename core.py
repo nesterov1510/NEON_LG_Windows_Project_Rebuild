@@ -6816,10 +6816,17 @@ class Api:
         self._adb_log(f'Приложений установлено: {len(packages)}')
         return {'ok': True, 'packages': packages}
 
+    def _adb_package_name(self, package):
+        """Android package names are dotted identifiers: reject anything else."""
+        name = (package or '').strip()
+        if not re.match(r'^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$', name):
+            return ''
+        return name
+
     def adb_uninstall(self, package):
-        package = (package or '').strip()
+        package = self._adb_package_name(package)
         if not package:
-            return {'ok': False, 'error': 'Не выбран пакет для удаления.'}
+            return {'ok': False, 'error': 'Не выбран корректный пакет для удаления.'}
         with self._adb_lock:
             client = self.adb_client
             if client is None or not client.connected:
@@ -6832,9 +6839,9 @@ class Api:
         return result
 
     def adb_launch(self, package):
-        package = (package or '').strip()
+        package = self._adb_package_name(package)
         if not package:
-            return {'ok': False, 'error': 'Не выбран пакет для запуска.'}
+            return {'ok': False, 'error': 'Не выбран корректный пакет для запуска.'}
         with self._adb_lock:
             client = self.adb_client
             if client is None or not client.connected:
