@@ -16,6 +16,8 @@ API_METHODS = (
     'adb_status', 'adb_scan', 'adb_connect', 'adb_disconnect', 'adb_pair', 'browse_apk',
     'adb_install_apk', 'adb_progress', 'adb_list_packages', 'adb_uninstall', 'adb_launch',
     'adb_shell', 'adb_reboot', 'read_adb_logs',
+    # shared settings storage: the tab remembers the last TV address
+    'load_settings', 'save_settings',
 )
 
 
@@ -67,6 +69,11 @@ def test_install_workflow_is_reachable_from_the_page():
                  'adbRefreshApps()', 'adbLaunchApp()', 'adbUninstallApp()', 'adbReboot()',
                  'adbShellRun()', 'adbScan()', 'adbConnect()', 'adbDisconnect()'):
         assert text in HTML, text
+
+
+def test_last_address_is_remembered_between_launches():
+    assert "save_settings({adb_ip:ip,adb_port:port})" in ANDROID_JS
+    assert 's.adb_ip' in ANDROID_JS and 's.adb_port' in ANDROID_JS
 
 
 def test_pairing_help_mentions_the_adb_binary():
