@@ -639,8 +639,13 @@ def build_install_plan(
         clean_platform = 'unknown'
     bridge = _bridge_state(tv_probe)
     model = ''
+    device_bits: list[str] = []
     if isinstance(tv_probe, dict):
         model = str(tv_probe.get('model') or '')
+        for key in ('model', 'chipset', 'osVersion', 'firmware'):
+            val = str(tv_probe.get(key) or '').strip()
+            if val:
+                device_bits.append(val)
     portal = (portal_url or '').strip()
 
     def channel(cid: str, title: str, available: str, note: str) -> dict:
@@ -751,6 +756,10 @@ def build_install_plan(
 
     summary_lines = [
         f'Платформа: {PLATFORM_LABELS[clean_platform]}' + (f' · {model}' if model else ''),
+    ]
+    if device_bits:
+        summary_lines.append('Устройство (по данным браузера ТВ): ' + ' · '.join(device_bits))
+    summary_lines += [
         'Каналы: ' + ', '.join(f"{c['title']} [{c['available']}]" for c in channels),
         'Рекомендация: ' + (recommended_entry['title'] if recommended_entry else recommended),
         'Шаги:',
@@ -2371,9 +2380,15 @@ body{{padding:28px 36px}}
   var hasBridge = (typeof window.Hisense_installApp === 'function');
   var model = '';
   var osVer = '';
+  var chipset = '';
+  var firmware = '';
   try {{ if (typeof Hisense_GetModelName === 'function') model = Hisense_GetModelName(); }} catch(e){{}}
   try {{ if (typeof Hisense_GetOSVersion === 'function') osVer = Hisense_GetOSVersion(); }} catch(e){{}}
+  try {{ if (typeof Hisense_GetChipSetName === 'function') chipset = Hisense_GetChipSetName(); }} catch(e){{}}
+  try {{ if (typeof Hisense_GetFirmWareVersion === 'function') firmware = Hisense_GetFirmWareVersion(); }} catch(e){{}}
   var envText = 'Модель: ' + (model || 'Браузер / Smart TV') + (osVer ? ' (' + osVer + ')' : '') +
+    (chipset ? '<br>SoC: ' + chipset : '') +
+    (firmware ? ' · ПО: ' + firmware : '') +
     '<br>HiUtils (Appinfo.json): ' + (hasHiUtils ? 'ДОСТУПЕН' : 'нет (нужен https://vidaahub.com)') +
     '<br>Hisense_installApp: ' + (hasBridge ? 'ДОСТУПЕН' : 'нет (нужен https://vidaahub.com)');
   document.getElementById('envInfo').innerHTML = envText;
@@ -2386,6 +2401,8 @@ body{{padding:28px 36px}}
       page: 'selfinstall',
       model: model,
       osVersion: osVer,
+      chipset: chipset,
+      firmware: firmware,
       ua: navigator.userAgent || '',
       href: String(window.location.href || ''),
       hasHiUtils: hasHiUtils,
@@ -3282,6 +3299,8 @@ class HisensePortalServer:
                 page = str(data.get('page') or '')
                 model = str(data.get('model') or '')
                 os_ver = str(data.get('osVersion') or '')
+                chipset = str(data.get('chipset') or '')
+                firmware = str(data.get('firmware') or '')
                 ua = str(data.get('ua') or self.headers.get('User-Agent') or '')
                 err = str(data.get('error') or '')
                 hi = data.get('hasHiUtils')
@@ -3291,6 +3310,8 @@ class HisensePortalServer:
                     parts.append(f'page={page}')
                 if model or os_ver:
                     parts.append(f'tv={model} {os_ver}'.strip())
+                if chipset or firmware:
+                    parts.append(f'soc={chipset} fw={firmware}'.strip())
                 if hi is not None or inst is not None:
                     parts.append(f'HiUtils={bool(hi)} installApp={bool(inst)}')
                 if err:

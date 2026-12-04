@@ -1025,3 +1025,34 @@ def test_install_plan_is_wired_into_desktop_ui_and_docs():
 
     readme = (ROOT / 'README.md').read_text(encoding='utf-8')
     assert 'docs/hisense-vidaa.md' in readme
+
+
+def test_vidaa_root_overview_is_documented_and_linked():
+    doc = (ROOT / 'docs' / 'vidaa-root.md').read_text(encoding='utf-8')
+    for needle in (
+        'superwatch',
+        'fetchFile',
+        'otaTest.sh',
+        'MTK9603',
+        'dm-verity',
+        'Teardown',
+        'VIDAA-PSIRT-2026-005',
+        'carteakey/alvidaa',
+    ):
+        assert needle in doc
+    assert 'vidaa-root.md' in (ROOT / 'docs' / 'hisense-vidaa.md').read_text(encoding='utf-8')
+    assert 'docs/vidaa-root.md' in (ROOT / 'README.md').read_text(encoding='utf-8')
+
+
+def test_selfinstaller_reports_chipset_and_firmware():
+    html = hisense_vidaa.build_tv_selfinstaller_html('http://192.168.1.2:18880')
+    assert 'Hisense_GetChipSetName' in html
+    assert 'Hisense_GetFirmWareVersion' in html
+    assert 'chipset: chipset' in html
+    assert 'firmware: firmware' in html
+
+    plan = hisense_vidaa.build_install_plan(
+        platform='vidaa', paired=True,
+        tv_probe={'model': '55U67LEVS', 'chipset': 'MTK9603', 'firmware': 'V0000.09.60A.Q0707'},
+    )
+    assert any('Устройство' in line and 'MTK9603' in line for line in plan['summary'].splitlines())
