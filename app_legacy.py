@@ -25,6 +25,7 @@ from PyQt5.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMenu,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizeGrip,
@@ -91,6 +92,8 @@ class NeonWindow(QMainWindow):
         self.sam_apps_busy = False
         self.his_busy = False
         self.net_busy = False
+        self.and_busy = False
+        self.and_connected = False
         self.vpn_state = 'DISCONNECTED'
         self.adapter_map = {}
         self._sam_found_devices = []
@@ -297,16 +300,17 @@ class NeonWindow(QMainWindow):
         brand_row.addLayout(bcol)
         lay.addLayout(brand_row)
 
-        # Navigation Buttons (tab_buttons[i] matches stack index i; display places 6 right below Samsung TV)
+        # Navigation Buttons (tab_buttons[i] matches stack index i; the display order below
+        # places Samsung Apps and Android TV next to their sibling TV sections)
         self.tab_buttons = []
-        icons = ['▣', '◈', '◆', '◉', '✦', '☎', '⊞']
+        icons = ['▣', '◈', '◆', '◉', '✦', '☎', '⊞', '▤']
         for idx, glyph in enumerate(icons):
             btn = QPushButton(glyph)
             btn.setObjectName('SideNavBtn')
             btn.setCursor(Qt.PointingHandCursor)
             btn.clicked.connect(lambda _chk=False, i=idx: self.switch_tab(i))
             self.tab_buttons.append(btn)
-        for vis_idx in (0, 1, 6, 2, 3, 4, 5):
+        for vis_idx in (0, 1, 6, 2, 7, 3, 4, 5):
             lay.addWidget(self.tab_buttons[vis_idx])
 
         # Live Telemetry Mini Widget inside Sidebar
@@ -539,6 +543,7 @@ class NeonWindow(QMainWindow):
         self._build_diag_page()
         self._build_callback_page()
         self._build_samsung_apps_page()
+        self._build_android_page()
 
         for cb in self.stack.findChildren(QComboBox):
             cb.setFocusPolicy(Qt.StrongFocus)
@@ -2942,6 +2947,520 @@ class NeonWindow(QMainWindow):
         grid.addWidget(self._make_split_page(left_scroll, right_shell, left_init=436))
         self.stack.addWidget(page)
 
+    # ------------------------------------------------------------------
+    # Android TV · ADB (APK install over the LAN)
+    # ------------------------------------------------------------------
+    def _build_android_page(self):
+        page = QWidget()
+        grid = QHBoxLayout(page)
+        grid.setContentsMargins(20, 14, 20, 12)
+        grid.setSpacing(0)
+
+        left_inner = QWidget()
+        left_inner.setObjectName('ScrollContent')
+        left = QVBoxLayout(left_inner)
+        left.setContentsMargins(2, 2, 10, 6)
+        left.setSpacing(12)
+
+        # Card 1: connection
+        card_conn, lay_conn = self._make_card('lbl_card_and_conn', '01', collapsible=True)
+        self.lbl_and_ip = QLabel()
+        self.lbl_and_ip.setObjectName('FieldLabel')
+        lay_conn.addWidget(self.lbl_and_ip)
+
+        ip_row = QHBoxLayout()
+        ip_row.setSpacing(8)
+        self.and_ip = QLineEdit()
+        self.and_ip.setPlaceholderText('192.168.1.102')
+        self.btn_and_scan = QPushButton()
+        self.btn_and_scan.setObjectName('NormalBtn')
+        self.btn_and_scan.setCursor(Qt.PointingHandCursor)
+        self.btn_and_scan.clicked.connect(self.adb_scan)
+        ip_row.addWidget(self.and_ip, 1)
+        ip_row.addWidget(self.btn_and_scan)
+        lay_conn.addLayout(ip_row)
+
+        self.lbl_and_found = QLabel()
+        self.lbl_and_found.setObjectName('FieldLabel')
+        self.lbl_and_found.setVisible(False)
+        lay_conn.addWidget(self.lbl_and_found)
+        self.and_found = QComboBox()
+        self.and_found.setVisible(False)
+        self.and_found.currentTextChanged.connect(self._adb_found_selected)
+        lay_conn.addWidget(self.and_found)
+
+        self.lbl_and_port = QLabel()
+        self.lbl_and_port.setObjectName('FieldLabel')
+        lay_conn.addWidget(self.lbl_and_port)
+        self.and_port = QLineEdit('5555')
+        self.and_port.setMaximumWidth(140)
+        self.and_port.setValidator(QRegExpValidator(QRegExp(r'^[0-9]{1,5}$')))
+        lay_conn.addWidget(self.and_port)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_and_connect = QPushButton()
+        self.btn_and_connect.setObjectName('PrimaryBtn')
+        self.btn_and_connect.setCursor(Qt.PointingHandCursor)
+        self.btn_and_connect.clicked.connect(self.adb_connect)
+        self.btn_and_disconnect = QPushButton()
+        self.btn_and_disconnect.setObjectName('GhostBtn')
+        self.btn_and_disconnect.setCursor(Qt.PointingHandCursor)
+        self.btn_and_disconnect.clicked.connect(self.adb_disconnect)
+        self.btn_and_info = QPushButton()
+        self.btn_and_info.setObjectName('NormalBtn')
+        self.btn_and_info.setCursor(Qt.PointingHandCursor)
+        self.btn_and_info.clicked.connect(self.adb_info)
+        btn_row.addWidget(self.btn_and_connect, 2)
+        btn_row.addWidget(self.btn_and_disconnect, 2)
+        btn_row.addWidget(self.btn_and_info, 1)
+        lay_conn.addLayout(btn_row)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(9)
+        self.and_status = StatusPill('DISCONNECTED')
+        status_row.addWidget(self.and_status)
+        status_row.addStretch(1)
+        lay_conn.addLayout(status_row)
+
+        self.and_info = QLabel()
+        self.and_info.setObjectName('HintLabel')
+        self.and_info.setWordWrap(True)
+        lay_conn.addWidget(self.and_info)
+
+        self.and_hint = QLabel()
+        self.and_hint.setObjectName('HintLabel')
+        self.and_hint.setWordWrap(True)
+        lay_conn.addWidget(self.and_hint)
+
+        self.lbl_and_pair = QLabel()
+        self.lbl_and_pair.setObjectName('FieldLabel')
+        lay_conn.addWidget(self.lbl_and_pair)
+        pair_row = QHBoxLayout()
+        pair_row.setSpacing(8)
+        self.and_pair_port = QLineEdit()
+        self.and_pair_port.setPlaceholderText('37711')
+        self.and_pair_port.setValidator(QRegExpValidator(QRegExp(r'^[0-9]{1,5}$')))
+        self.and_pair_code = QLineEdit()
+        self.and_pair_code.setPlaceholderText('123456')
+        self.and_pair_code.setValidator(QRegExpValidator(QRegExp(r'^[0-9]{6}$')))
+        self.btn_and_pair = QPushButton()
+        self.btn_and_pair.setObjectName('NormalBtn')
+        self.btn_and_pair.setCursor(Qt.PointingHandCursor)
+        self.btn_and_pair.clicked.connect(self.adb_pair)
+        pair_row.addWidget(self.and_pair_port, 1)
+        pair_row.addWidget(self.and_pair_code, 1)
+        pair_row.addWidget(self.btn_and_pair)
+        lay_conn.addLayout(pair_row)
+        self.and_pair_hint = QLabel()
+        self.and_pair_hint.setObjectName('HintLabel')
+        self.and_pair_hint.setWordWrap(True)
+        lay_conn.addWidget(self.and_pair_hint)
+        left.addWidget(card_conn)
+
+        # Card 2: APK install + installed apps
+        card_apk, lay_apk = self._make_card('lbl_card_and_apk', '02', collapsible=False)
+        self.lbl_and_apk = QLabel()
+        self.lbl_and_apk.setObjectName('FieldLabel')
+        lay_apk.addWidget(self.lbl_and_apk)
+        apk_row = QHBoxLayout()
+        apk_row.setSpacing(8)
+        self.and_apk = QLineEdit()
+        self.and_apk.setPlaceholderText('app.apk')
+        self.btn_and_pick = QPushButton()
+        self.btn_and_pick.setObjectName('NormalBtn')
+        self.btn_and_pick.setCursor(Qt.PointingHandCursor)
+        self.btn_and_pick.clicked.connect(self.adb_browse_apk)
+        apk_row.addWidget(self.and_apk, 1)
+        apk_row.addWidget(self.btn_and_pick)
+        lay_apk.addLayout(apk_row)
+
+        install_row = QHBoxLayout()
+        install_row.setSpacing(8)
+        self.btn_and_install = QPushButton()
+        self.btn_and_install.setObjectName('PrimaryBtn')
+        self.btn_and_install.setCursor(Qt.PointingHandCursor)
+        self.btn_and_install.clicked.connect(lambda _c=False: self.adb_install(False))
+        self.btn_and_install_launch = QPushButton()
+        self.btn_and_install_launch.setObjectName('AccentBtn')
+        self.btn_and_install_launch.setCursor(Qt.PointingHandCursor)
+        self.btn_and_install_launch.clicked.connect(lambda _c=False: self.adb_install(True))
+        install_row.addWidget(self.btn_and_install, 1)
+        install_row.addWidget(self.btn_and_install_launch, 1)
+        lay_apk.addLayout(install_row)
+
+        self.and_progress = QProgressBar()
+        self.and_progress.setRange(0, 100)
+        self.and_progress.setValue(0)
+        self.and_progress.setTextVisible(False)
+        self.and_progress.setFixedHeight(8)
+        lay_apk.addWidget(self.and_progress)
+        self.and_progress_lbl = QLabel('—')
+        self.and_progress_lbl.setObjectName('HintLabel')
+        lay_apk.addWidget(self.and_progress_lbl)
+
+        self.lbl_and_apps = QLabel()
+        self.lbl_and_apps.setObjectName('FieldLabel')
+        lay_apk.addWidget(self.lbl_and_apps)
+        apps_row = QHBoxLayout()
+        apps_row.setSpacing(8)
+        self.and_apps = QComboBox()
+        self.and_apps.setMinimumContentsLength(18)
+        self.btn_and_refresh_apps = QPushButton()
+        self.btn_and_refresh_apps.setObjectName('NormalBtn')
+        self.btn_and_refresh_apps.setCursor(Qt.PointingHandCursor)
+        self.btn_and_refresh_apps.clicked.connect(self.adb_refresh_apps)
+        apps_row.addWidget(self.and_apps, 1)
+        apps_row.addWidget(self.btn_and_refresh_apps)
+        lay_apk.addLayout(apps_row)
+
+        app_actions = QHBoxLayout()
+        app_actions.setSpacing(8)
+        self.btn_and_launch_app = QPushButton()
+        self.btn_and_launch_app.setObjectName('AccentBtn')
+        self.btn_and_launch_app.setCursor(Qt.PointingHandCursor)
+        self.btn_and_launch_app.clicked.connect(self.adb_launch_app)
+        self.btn_and_uninstall_app = QPushButton()
+        self.btn_and_uninstall_app.setObjectName('DangerBtn')
+        self.btn_and_uninstall_app.setCursor(Qt.PointingHandCursor)
+        self.btn_and_uninstall_app.clicked.connect(self.adb_uninstall_app)
+        self.btn_and_reboot = QPushButton()
+        self.btn_and_reboot.setObjectName('GhostBtn')
+        self.btn_and_reboot.setCursor(Qt.PointingHandCursor)
+        self.btn_and_reboot.clicked.connect(self.adb_reboot)
+        app_actions.addWidget(self.btn_and_launch_app, 1)
+        app_actions.addWidget(self.btn_and_uninstall_app, 1)
+        app_actions.addWidget(self.btn_and_reboot, 1)
+        lay_apk.addLayout(app_actions)
+
+        self.lbl_and_shell = QLabel()
+        self.lbl_and_shell.setObjectName('FieldLabel')
+        lay_apk.addWidget(self.lbl_and_shell)
+        shell_row = QHBoxLayout()
+        shell_row.setSpacing(8)
+        self.and_shell = QLineEdit()
+        self.and_shell.setPlaceholderText('pm list packages -3')
+        self.and_shell.returnPressed.connect(self.adb_shell_run)
+        self.btn_and_shell_run = QPushButton()
+        self.btn_and_shell_run.setObjectName('NormalBtn')
+        self.btn_and_shell_run.setCursor(Qt.PointingHandCursor)
+        self.btn_and_shell_run.clicked.connect(self.adb_shell_run)
+        shell_row.addWidget(self.and_shell, 1)
+        shell_row.addWidget(self.btn_and_shell_run)
+        lay_apk.addLayout(shell_row)
+        left.addWidget(card_apk)
+        left.addStretch(1)
+
+        left_scroll = self._wrap_scroll(left_inner)
+
+        right_shell = QWidget()
+        right_shell.setObjectName('ScrollContent')
+        right = QVBoxLayout(right_shell)
+        right.setContentsMargins(10, 2, 2, 4)
+        right.setSpacing(10)
+        self.and_summary = KpiCard('ANDROID TV', '—', '')
+        right.addWidget(self.and_summary)
+        self.and_term = NeonTerminal(on_save=self._save_log_dialog)
+        right.addWidget(self.and_term, 1)
+
+        grid.addWidget(self._make_split_page(left_scroll, right_shell, left_init=452))
+        self.stack.addWidget(page)
+        self._adb_sync_status()
+
+    def _apply_android_translations(self):
+        self.tab_buttons[7].setText('▤   ' + self.t('nav_and'))
+        self.lbl_card_and_conn.setText(self.t('card_and_conn'))
+        self.lbl_card_and_apk.setText(self.t('card_and_apk'))
+        self.lbl_and_ip.setText(self.t('lbl_and_ip'))
+        self.lbl_and_port.setText(self.t('lbl_and_port'))
+        self.lbl_and_found.setText(self.t('lbl_and_found'))
+        self.btn_and_scan.setText(self.t('btn_and_scan'))
+        self.btn_and_connect.setText(self.t('btn_and_connect'))
+        self.btn_and_disconnect.setText(self.t('btn_and_disconnect'))
+        self.btn_and_info.setText(self.t('btn_and_info'))
+        self.lbl_and_pair.setText(self.t('lbl_and_pair'))
+        self.btn_and_pair.setText(self.t('btn_and_pair'))
+        self.and_hint.setText(self.t('hint_and_conn'))
+        self.and_pair_hint.setText(self.t('hint_and_pair'))
+        self.lbl_and_apk.setText(self.t('lbl_and_apk'))
+        self.btn_and_pick.setText(self.t('btn_and_pick'))
+        self.btn_and_install.setText(self.t('btn_and_install'))
+        self.btn_and_install_launch.setText(self.t('btn_and_install_launch'))
+        self.lbl_and_apps.setText(self.t('lbl_and_apps'))
+        self.btn_and_refresh_apps.setText(self.t('btn_and_refresh_apps'))
+        self.btn_and_launch_app.setText(self.t('btn_and_launch_app'))
+        self.btn_and_uninstall_app.setText(self.t('btn_and_uninstall_app'))
+        self.btn_and_reboot.setText(self.t('btn_and_reboot'))
+        self.lbl_and_shell.setText(self.t('lbl_and_shell'))
+        self.btn_and_shell_run.setText(self.t('btn_and_shell_run'))
+        if not self.and_connected:
+            self.and_status.set_state('DISCONNECTED', self.t('and_status_idle'))
+            if not self.and_info.text():
+                self.and_info.setText(self.t('and_idle_hint'))
+
+    def _adb_sync_status(self):
+        try:
+            st = self.api.adb_status() or {}
+        except Exception:
+            st = {}
+        self.and_connected = bool(st.get('connected'))
+        self._adb_render_status(st)
+
+    def _adb_render_status(self, st):
+        st = st or {}
+        if st.get('connected'):
+            model = st.get('model') or st.get('device') or st.get('host') or 'TV'
+            self.and_status.set_state('CONNECTED', 'CONNECTED · ' + model)
+            details = [st.get('manufacturer'), st.get('model'),
+                       'Android ' + (st.get('android') or '?'),
+                       'SDK ' + (st.get('sdk') or '?'), st.get('abi'), st.get('host')]
+            self.and_info.setText(' · '.join([part for part in details if part]))
+            self.and_summary.set_data(model, sub='Android ' + (st.get('android') or '?') +
+                                      (' · ' + st['host'] if st.get('host') else ''))
+        else:
+            self.and_status.set_state('DISCONNECTED', self.t('and_status_idle'))
+            self.and_summary.set_data('—', sub='не подключен' if self.lang == 'ru' else 'not connected')
+            self.and_info.setText(self.t('and_idle_hint'))
+
+    def _adb_render_progress(self, progress):
+        if not hasattr(self, 'and_progress'):
+            return
+        total = progress.get('total') or 0
+        phase = progress.get('phase') or ''
+        if total:
+            percent = int(progress.get('percent') or 0)
+            self.and_progress.setValue(percent)
+            sent_mb = (progress.get('sent') or 0) / 1048576.0
+            total_mb = total / 1048576.0
+            state = {'install': '', 'done': ' · установлено', 'error': ' · ошибка'}.get(phase, '')
+            self.and_progress_lbl.setText('%d%% · %.1f / %.1f МБ%s' % (percent, sent_mb, total_mb, state))
+        elif progress.get('message'):
+            self.and_progress_lbl.setText(str(progress['message']))
+
+    def _adb_found_selected(self, ip):
+        if ip:
+            self.and_ip.setText(ip)
+
+    def _adb_require_connection(self):
+        self._adb_sync_status()
+        if self.and_connected:
+            return True
+        self.toast.show_toast('Сначала подключитесь к Android TV по ADB' if self.lang == 'ru'
+                              else 'Connect to the Android TV over ADB first', 'warn')
+        return False
+
+    def adb_scan(self):
+        self.log('$ adb scan · TCP 5555')
+        self._run_async('and', self.api.adb_scan, self._adb_scan_done,
+                        scan_title='SCANNING LAN FOR ADB 5555')
+
+    def _adb_scan_done(self, result):
+        if not isinstance(result, dict):
+            return
+        hosts = result.get('hosts') or []
+        if not hosts:
+            self.toast.show_toast('ADB-устройства не найдены' if self.lang == 'ru'
+                                  else 'No ADB devices found', 'warn')
+            return
+        self.and_found.blockSignals(True)
+        self.and_found.clear()
+        for host in hosts:
+            self.and_found.addItem(host)
+        self.and_found.blockSignals(False)
+        self.and_found.setVisible(True)
+        self.lbl_and_found.setVisible(True)
+        self.and_found.setCurrentIndex(0)
+        self.and_ip.setText(hosts[0])
+        self.toast.show_toast(('Найдено устройств: %d' if self.lang == 'ru' else 'Devices found: %d') % len(hosts), 'info')
+
+    def adb_connect(self):
+        ip = self.and_ip.text().strip()
+        port = self.and_port.text().strip() or '5555'
+        if not ip:
+            self.toast.show_toast('Введите IP Android TV' if self.lang == 'ru' else 'Enter the Android TV IP', 'warn')
+            return
+        self.log('$ adb connect %s:%s' % (ip, port))
+        self.and_status.set_state('CONNECTING', self.t('and_status_connecting'))
+        self.and_info.setText('Ожидание ответа ТВ… Подтвердите запрос на экране телевизора.' if self.lang == 'ru'
+                              else 'Waiting for the TV… Accept the prompt on the TV screen.')
+        self._run_async('and', lambda: self.api.adb_connect(ip, port), self._adb_connect_done)
+
+    def _adb_connect_done(self, result):
+        if not isinstance(result, dict):
+            return
+        if result.get('ok'):
+            self.and_connected = True
+            self._adb_render_status(result)
+            try:
+                self.api.save_settings({'adb_ip': self.and_ip.text().strip(),
+                                        'adb_port': self.and_port.text().strip()})
+            except Exception:
+                pass
+            self.toast.show_toast('Подключено: ' + (result.get('model') or result.get('host') or 'Android TV'), 'info')
+            self.adb_refresh_apps()
+        else:
+            self.and_connected = False
+            self.and_status.set_state('ERROR', 'NOT AUTHORIZED' if result.get('needs_authorization') else 'DISCONNECTED')
+            if result.get('needs_authorization'):
+                self.and_info.setText('ТВ ждёт подтверждения на экране. Разрешите отладку и нажмите ПОДКЛЮЧИТЬ снова.'
+                                      if self.lang == 'ru' else
+                                      'The TV is waiting for on-screen confirmation. Allow debugging and press CONNECT again.')
+            elif result.get('error'):
+                self.and_info.setText(result['error'])
+
+    def adb_disconnect(self):
+        self._run_async('and', self.api.adb_disconnect, lambda _r: self._adb_sync_status())
+
+    def adb_info(self):
+        self._adb_sync_status()
+        st = self.api.adb_status() or {}
+        if not st.get('connected'):
+            self.toast.show_toast('Сначала подключитесь к Android TV' if self.lang == 'ru'
+                                  else 'Connect to the Android TV first', 'warn')
+            return
+        self.log('[i] ' + ' · '.join('%s=%s' % (k, v) for k, v in st.items() if v))
+
+    def adb_pair(self):
+        ip = self.and_ip.text().strip()
+        port = self.and_pair_port.text().strip()
+        code = self.and_pair_code.text().strip()
+        if not ip or not port or not code:
+            self.toast.show_toast('Нужны IP, порт сопряжения и код с экрана ТВ' if self.lang == 'ru'
+                                  else 'IP, pairing port and the on-screen code are required', 'warn')
+            return
+        self.log('$ adb pair %s:%s' % (ip, port))
+        self._run_async('and', lambda: self.api.adb_pair(ip, port, code), self._adb_pair_done)
+
+    def _adb_pair_done(self, result):
+        if isinstance(result, dict) and result.get('ok'):
+            self.and_pair_code.setText('')
+            self.toast.show_toast('Сопряжение выполнено, подключаюсь…' if self.lang == 'ru'
+                                  else 'Paired — connecting…', 'info')
+            self.adb_connect()
+
+    def adb_browse_apk(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Выберите APK' if self.lang == 'ru' else 'Select an APK',
+                                              '', 'Android package (*.apk);;All files (*)')
+        if path:
+            self.and_apk.setText(path)
+        return path
+
+    def adb_install(self, launch=False):
+        if not self._adb_require_connection():
+            return
+        path = self.and_apk.text().strip()
+        if not path:
+            path = self.adb_browse_apk()
+            if not path:
+                return
+        if not os.path.isfile(path):
+            self.toast.show_toast('Файл APK не найден' if self.lang == 'ru' else 'APK file not found', 'error')
+            return
+        self.log('[!] Только доверенные APK: устанавливайте файлы из проверенных источников.' if self.lang == 'ru'
+                 else '[!] Trusted APKs only: install files from sources you trust.')
+        self.log('$ adb install %s%s' % ('--launch ' if launch else '', os.path.basename(path)))
+        self.and_progress.setValue(0)
+        self.and_progress_lbl.setText('0%')
+        self._run_async('and', lambda: self.api.adb_install_apk(path, bool(launch)), self._adb_install_done,
+                        scan_title='UPLOADING APK')
+
+    def _adb_install_done(self, result):
+        if not isinstance(result, dict):
+            return
+        if result.get('ok'):
+            self.and_progress.setValue(100)
+            package = result.get('package') or ''
+            self.toast.show_toast('APK установлен' + (' · ' + package if package else ''), 'info')
+            if package:
+                self.and_summary.set_data(package, sub='установлено' if self.lang == 'ru' else 'installed')
+            self.adb_refresh_apps()
+        elif not result.get('cancelled'):
+            self.and_progress.setValue(0)
+            self.and_progress_lbl.setText('ошибка' if self.lang == 'ru' else 'failed')
+
+    def adb_refresh_apps(self):
+        if not self.and_connected:
+            self._adb_sync_status()
+        if not self.and_connected:
+            return
+        self._run_async('and', self.api.adb_list_packages, self._adb_apps_done)
+
+    def _adb_apps_done(self, result):
+        if not isinstance(result, dict) or not result.get('ok'):
+            return
+        packages = result.get('packages') or []
+        self.and_apps.blockSignals(True)
+        self.and_apps.clear()
+        for pkg in packages:
+            self.and_apps.addItem(pkg)
+        self.and_apps.blockSignals(False)
+        self.log('[i] Приложений на ТВ: %d' % len(packages) if self.lang == 'ru'
+                 else '[i] Apps on the TV: %d' % len(packages))
+
+    def _adb_selected_package(self):
+        pkg = self.and_apps.currentText().strip()
+        if not pkg:
+            self.toast.show_toast('Выберите приложение из списка' if self.lang == 'ru'
+                                  else 'Pick an app from the list', 'warn')
+        return pkg
+
+    def adb_launch_app(self):
+        if not self._adb_require_connection():
+            return
+        pkg = self._adb_selected_package()
+        if not pkg:
+            return
+        self.log('$ monkey -p %s' % pkg)
+        self._run_async('and', lambda: self.api.adb_launch(pkg))
+
+    def adb_uninstall_app(self):
+        if not self._adb_require_connection():
+            return
+        pkg = self._adb_selected_package()
+        if not pkg:
+            return
+        body = ('Удалить с телевизора ' + pkg + '?' if self.lang == 'ru'
+                else 'Uninstall ' + pkg + ' from the TV?')
+        if ConfirmDialog(self, 'ADB uninstall' if self.lang != 'ru' else 'Удаление приложения',
+                         body, 'Удалить' if self.lang == 'ru' else 'Uninstall',
+                         'Отмена' if self.lang == 'ru' else 'Cancel', danger=True).exec_() != ConfirmDialog.Accepted:
+            return
+        self.log('$ pm uninstall %s' % pkg)
+        self._run_async('and', lambda: self.api.adb_uninstall(pkg),
+                        lambda r: self.adb_refresh_apps() if isinstance(r, dict) and r.get('ok') else None)
+
+    def adb_reboot(self):
+        if not self._adb_require_connection():
+            return
+        body = 'Перезагрузить Android TV?' if self.lang == 'ru' else 'Reboot the Android TV?'
+        if ConfirmDialog(self, 'ADB reboot' if self.lang != 'ru' else 'Перезагрузка ТВ',
+                         body, 'Перезагрузить' if self.lang == 'ru' else 'Reboot',
+                         'Отмена' if self.lang == 'ru' else 'Cancel', danger=True).exec_() != ConfirmDialog.Accepted:
+            return
+        self.and_status.set_state('CONNECTING', self.t('and_status_rebooting'))
+        self._run_async('and', lambda: self.api.adb_reboot(''), self._adb_reboot_done)
+
+    def _adb_reboot_done(self, result):
+        if isinstance(result, dict) and result.get('ok'):
+            self.and_connected = False
+            self.and_status.set_state('DISCONNECTED', self.t('and_status_rebooting'))
+            self.toast.show_toast('ТВ перезагружается' if self.lang == 'ru' else 'The TV is rebooting', 'info')
+
+    def adb_shell_run(self):
+        if not self._adb_require_connection():
+            return
+        command = self.and_shell.text().strip()
+        if not command:
+            self.toast.show_toast('Введите команду' if self.lang == 'ru' else 'Enter a command', 'warn')
+            return
+        self.log('$ adb shell %s' % command)
+        self._run_async('and', lambda: self.api.adb_shell(command), self._adb_shell_done)
+
+    def _adb_shell_done(self, result):
+        if isinstance(result, dict) and result.get('ok') and result.get('output'):
+            for line in str(result['output']).splitlines():
+                self.and_term.append_line(line)
+
     def _build_footer(self):
         foot = QFrame()
         foot.setFixedHeight(26)
@@ -2970,6 +3489,7 @@ class NeonWindow(QMainWindow):
         self.tab_buttons[4].setText('✦   ' + self.t('nav_diag'))
         self.tab_buttons[5].setText('☎   MSB CALLBACK')
         self.tab_buttons[6].setText('⊞   ' + self.t('nav_sam_apps'))
+        self.tab_buttons[7].setText('▤   ' + self.t('nav_and'))
         self.side_status_cap.setText(self.t('side_status'))
         self.side_tv_lbl.setText(self.t('side_tv'))
         self.side_sam_lbl.setText(self.t('side_sam'))
@@ -2980,6 +3500,7 @@ class NeonWindow(QMainWindow):
         self.fx_switch.setText(self.t('side_fx'))
 
         self._update_page_header()
+        self._apply_android_translations()
 
         self.lbl_card_conn.setText(self.t('card_conn'))
         self.lbl_ip.setText(self.t('lbl_ip'))
@@ -3398,6 +3919,7 @@ class NeonWindow(QMainWindow):
             ('page_diag_title', 'page_diag_sub'),
             None,
             ('page_sam_apps_title', 'page_sam_apps_sub'),
+            ('page_and_title', 'page_and_sub'),
         ]
         if self.current_tab == 5:
             self.page_title.setText('MSB CALLBACK')
@@ -3408,6 +3930,8 @@ class NeonWindow(QMainWindow):
         self.page_sub.setText(self.t(sk))
 
     def _restore_saved_inputs(self):
+        self.and_ip.setText(self.settings.get('adb_ip', '192.168.1.102'))
+        self.and_port.setText(str(self.settings.get('adb_port', '5555')))
         self.tv_ip.setText(self.settings.get('tv_ip', '192.168.1.100'))
         self.chk_os26.setChecked(bool(self.settings.get('webos26', False)))
         sam_ip_val = self.settings.get('samsung_ip', '192.168.1.101')
@@ -3512,6 +4036,8 @@ class NeonWindow(QMainWindow):
             self._update_page_header()
         if index == 6 and not self._sam_apps_loaded and not self.sam_apps_busy:
             self.refresh_samsung_catalog(force=False)
+        if index == 7:
+            self._adb_sync_status()
 
     def _on_fx_toggled(self, enabled):
         self.backdrop.set_fx_enabled(enabled)
@@ -3721,6 +4247,7 @@ class NeonWindow(QMainWindow):
             self.sam_apps_term.append_line(line, kind=kind)
             self.his_term.append_line(line, kind=kind)
             self.vpn_term.append_line(line, kind=kind)
+            self.and_term.append_line(line, kind=kind)
 
     def _save_log_dialog(self, text):
         path, _ = QFileDialog.getSaveFileName(self, 'Save NEON Log', 'neon-log.txt', 'Text files (*.txt);;All files (*.*)')
@@ -3743,6 +4270,8 @@ class NeonWindow(QMainWindow):
             return
         if channel == 'net' and self.net_busy:
             return
+        if channel == 'and' and self.and_busy:
+            return
         if channel == 'tv':
             self.tv_busy = True
             self.tv_term.scanner.start(scan_title or self.t('scanner_title'), self.t('scanner_tag'))
@@ -3758,6 +4287,9 @@ class NeonWindow(QMainWindow):
         elif channel == 'net':
             self.net_busy = True
             self.vpn_term.scanner.start(scan_title or self.t('scanner_title'), self.t('scanner_tag'))
+        elif channel == 'and':
+            self.and_busy = True
+            self.and_term.scanner.start(scan_title or self.t('scanner_title'), self.t('scanner_tag'))
 
         self._sync_status_badges()
 
@@ -3789,6 +4321,9 @@ class NeonWindow(QMainWindow):
                 elif channel == 'net':
                     self.net_busy = False
                     self.vpn_term.scanner.stop()
+                elif channel == 'and':
+                    self.and_busy = False
+                    self.and_term.scanner.stop()
 
                 if error:
                     self.log('[!] ' + error, 'bad')
@@ -3824,6 +4359,20 @@ class NeonWindow(QMainWindow):
             his = self.api.read_hisense_logs()
             for line in his.get('logs', []):
                 self.his_term.append_line(line)
+        except Exception:
+            pass
+
+        try:
+            seen = getattr(self, '_adb_log_seen', 0)
+            adb_lines = self.api.read_adb_logs() or []
+            for line in adb_lines[seen:]:
+                self.and_term.append_line(line)
+            self._adb_log_seen = len(adb_lines)
+        except Exception:
+            pass
+
+        try:
+            self._adb_render_progress(self.api.adb_progress() or {})
         except Exception:
             pass
 
