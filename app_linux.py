@@ -158,6 +158,23 @@ def collect_diagnostics():
     webkit_lib = find_runtime_library('webkit2gtk-4.1', 'webkit2gtk-4.0')
     rows.append(('libwebkit2gtk runtime', webkit_lib or 'not found', bool(webkit_lib)))
 
+    # Android TV / ADB works without the adb binary (the protocol is built in),
+    # it only needs "cryptography" for the RSA handshake.
+    try:
+        import android_adb
+        engine_ok = android_adb.rsa is not None
+        rows.append(('ADB (Android TV)', 'ready (RSA auth built in)' if engine_ok
+                     else 'needs the "cryptography" package', engine_ok))
+    except Exception as exc:  # pragma: no cover - defensive
+        rows.append(('ADB (Android TV)', f'missing ({exc})', False))
+    try:
+        import android_adb as _adb
+        adb_binary = _adb.find_adb_binary()
+    except Exception:  # pragma: no cover - defensive
+        adb_binary = ''
+    rows.append(('adb binary (pairing)', adb_binary or
+                 'not installed — optional, only for Android 11+ pairing', True))
+
     webview_status, webview_error = probe_webview()
     rows.append(('pywebview', webview_status or f'missing ({webview_error})', bool(webview_status)))
 

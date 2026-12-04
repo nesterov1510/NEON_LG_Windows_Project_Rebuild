@@ -20,7 +20,7 @@ The modern WebView2 edition (`app.py` + `ui.html`) is also maintained for Window
 
 NEON runs on Linux/Ubuntu as a self-contained **AppImage** (no install needed — just `chmod +x` and run). The Linux launcher uses the same WebView UI as Windows.
 
-- **Works on Linux:** Samsung Tizen install/launch (SDB over TCP), Alem TV app generation and install, TV SSH control, all UI features.
+- **Works on Linux:** Samsung Tizen install/launch (SDB over TCP), Android TV/приставки — установка APK по ADB (движок встроен, `adb` в системе не нужен; сопряжение на Android 11+ требует `sudo apt install adb`), Alem TV app generation and install, TV SSH control, all UI features.
 - **Windows-only on Linux:** VPN/Hotspot/ICS controls (OpenVPN engine, `netsh`, WinRT) report a friendly "available in the Windows build" error — use the Windows build for VPN features.
 
 **System runtime (once):** the AppImage bundles Python, all Python packages, PyGObject and
@@ -89,6 +89,9 @@ The UI lists United States `22282`, CIS/SNG `3642` (requested; **not verified by
 
 ### Установка приложения из файла
 На странице LG нажмите **«Выбрать IPK и установить»** после подключения к Developer Mode по SSH. Выбранный IPK загружается на ТВ и устанавливается без изменения подписи; NEON не подписывает LG IPK. На странице Samsung укажите IP ТВ и нажмите **«Выбрать WGT и установить»**. NEON проверяет WGT с Tizen web-манифестом, использует сохранённый сертификат Samsung для этого ТВ или предлагает вход в Samsung Account, затем переподписывает и отправляет пакет через SDB. Оригинальный файл на компьютере не изменяется. Только используйте доверенные файлы: подпись NEON не делает чужой код безопасным. На телевизоре должен быть включён Developer Mode, для Samsung — указан IP компьютера и выполнена перезагрузка. Установка стороннего приложения может обновить приложение с тем же ID, а замена подписи автора может привести к отказу ТВ; NEON не удаляет установленные приложения автоматически. Совместимость, привилегии и запуск зависят от пакета, сертификата и модели ТВ. Физическая проверка требуется. Поддерживаются файлы до 128 МБ, WGT — только веб-приложения Tizen, не TPK и не другие форматы.
+
+### Android TV: установка APK по ADB
+Вкладка **ANDROID TV · ADB** ставит `.apk` на Android TV, Google TV и Android‑приставки по локальной сети, без `adb` на компьютере: NEON сам говорит по протоколу ADB (порт 5555, RSA‑ключ, `pm install`). На телевизоре включите «Для разработчиков → Отладка по USB / по сети» и подтвердите запрос пультом — ключ сохраняется, поэтому спрашивает только один раз. Дальше: выбор APK, установка (в том числе «установить и открыть»), список установленных приложений, запуск, удаление, перезагрузка ТВ и произвольная команда `adb shell`. На Android 11+ и Google TV с «Отладкой по Wi‑Fi» сначала выполняется сопряжение по коду с экрана ТВ (для этого шага нужен официальный `adb`: `sudo apt install adb`). Кнопка **⌕ SCAN** находит в сети все устройства с открытым портом 5555. Полные инструкции, ограничения (split‑APK, `.xapk`) и таблица ошибок — в [docs/android-tv.md](docs/android-tv.md).
 
 ### Belet Samsung: клиент для телевизоров Samsung
 Отдельный веб-клиент Tizen находится в `belet_samsung_native/`: вход по SMS-коду или QR, обновление сессии, главная со строками и баннером, разделы каталога, поиск с экранной клавиатурой, карточка фильма с сезонами и сериями, избранное, профиль с подпиской, плеер HLS с перемоткой и записью прогресса просмотра. Сценарии воспроизведены по декомпилированному Android-приложению Belet 4.3.3 и сверены с запросами сайта `belet.tm`.

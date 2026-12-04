@@ -147,10 +147,15 @@ sudo apt install python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 libwebkit2
 | `Не удалось открыть дисплей` | запуск по SSH без X/Wayland | нужен графический сеанс (`DISPLAY`/`WAYLAND_DISPLAY`) |
 | Долгий запуск на Wayland | инициализация WebKit | нормально на первый запуск |
 | `Недопустимая инструкция (SIGILL)` сразу, без вывода | бинарники собраны под x86-64-v3 (AVX2), а CPU старее | взять сборку с раннера Ubuntu 24.04 / распаковать `.tar.gz` и запустить `AppRun` |
+| Вкладка ANDROID TV: `refused the connection` | на телевизоре выключена отладка ADB или другой порт | включить «Отладка по USB/сети», порт 5555 (см. [android-tv.md](android-tv.md)) |
+| `This TV requires ADB pairing` | Android 11+/Google TV с «Отладкой по Wi‑Fi» | сопряжение по коду: `sudo apt install adb`, затем PAIR на вкладке ANDROID TV |
 
 ## 7. Ограничения Linux-версии
 
 - VPN/Hotspot/ICS/Happ-TUN — только Windows (нужны `netsh`, OpenVPN-движок, WinRT).
 - Установка пакетов на ТВ требует доступа по сети к телевизору (Developer Mode / SDB).
+- Android TV / приставки: установка APK по ADB работает без `adb` в системе (протокол
+  встроен), но сопряжение с кодом на Android 11+ требует официальный `adb`
+  (`sudo apt install adb`). Подробности — [android-tv.md](android-tv.md).
 - Профиль WebView (localStorage, куки) хранится в `~/.local/share/NEON_LG_Windows_Project`
   (`$XDG_DATA_HOME/NEON_LG_Windows_Project`), поэтому логин Alem TV переживает перезапуск.

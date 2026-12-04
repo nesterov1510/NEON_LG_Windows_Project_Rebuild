@@ -28,6 +28,7 @@ import uuid
 import paramiko
 
 from lg_remote import LGRemote, ALLOWED_KEYS as LG_REMOTE_KEYS
+import android_adb
 import vless
 import happ_client
 import msb_callback
@@ -166,6 +167,11 @@ class Api:
             log_fn=self._hisense_log,
         )
         self._hisense_portal = hisense_vidaa.HisensePortalServer(log_fn=self._hisense_log)
+        self.adb_client = None
+        self._adb_lock = threading.RLock()
+        self._adb_progress = {}
+        self._adb_logs = []
+        self._adb_log_lock = threading.Lock()
 
     def _data_dir(self):
         base = os.environ.get('APPDATA') or os.path.join(os.path.expanduser('~'), '.config')
@@ -4515,6 +4521,10 @@ class Api:
         }
 
     def close(self):
+        try:
+            self._adb_close_client()
+        except Exception:
+            pass
         if platform.system() == 'Windows' and (self.app_shared_pair or self.ethernet_active):
             try:
                 self.stop_vpn_ethernet()
@@ -6614,3 +6624,259 @@ class Api:
         self._hisense_log('Локальный сервер / мост Hisense VIDAA остановлен')
         return {'ok': True}
 
+    # ------------------------------------------------------------------
+    # Android TV / ADB (installing APK packages without the adb binary)
+    # ------------------------------------------------------------------
+    def _adb_log(self, msg):
+        line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+        with self._adb_log_lock:
+            self._adb_logs.append(line)
+            if len(self._adb_logs) > 400:
+                self._adb_logs = self._adb_logs[-300:]
+        try:
+            self._logger.info('[ADB] %s', msg)
+        except Exception:
+            pass
+
+    def read_adb_logs(self):
+        with self._adb_log_lock:
+            return list(self._adb_logs)
+
+    def _adb_progress_update(self, phase='', sent=0, total=0, message=''):
+        percent = int(sent * 100 / total) if total else 0
+        self._adb_progress = {'phase': phase, 'sent': sent, 'total': total,
+                              'percent': percent, 'message': message}
+
+    def adb_progress(self):
+        return dict(self._adb_progress)
+
+    def adb_status(self):
+        client = self.adb_client
+        if client is None or not client.connected:
+            return {'connected': False, 'host': '', 'model': '', 'android': ''}
+        info = dict(getattr(client, 'last_info', {}) or {})
+        info['connected'] = True
+        return info
+
+    def adb_scan(self, networks=None):
+        """Find Android TVs with ADB enabled (TCP 5555) on the local network."""
+        try:
+            if isinstance(networks, str):
+                networks = [item.strip() for item in networks.split(',') if item.strip()]
+            hosts = android_adb.scan_adb_hosts(networks=networks or None)
+        except Exception as exc:
+            self._adb_log(f'Сканирование ADB не удалось: {exc}')
+            return {'ok': False, 'error': str(exc), 'hosts': []}
+        self._adb_log(f'ADB: найдено устройств — {len(hosts)}'
+                      + ((' (' + ', '.join(hosts) + ')') if hosts else ''))
+        return {'ok': True, 'hosts': hosts}
+
+    def adb_connect(self, ip=None, port=None):
+        """Connect to an Android TV over ADB (Developer options -> debugging)."""
+        host = self._normalize_ip(ip or (self.adb_client.host if self.adb_client else ''))
+        if not host:
+            return {'ok': False, 'error': 'Введите IP-адрес Android TV.'}
+        raw_port = '' if port in (None, '') else str(port).strip()
+        try:
+            port_number = int(raw_port) if raw_port else android_adb.ADB_PORT
+        except (TypeError, ValueError):
+            return {'ok': False, 'error': 'Порт ADB должен быть числом (обычно 5555).'}
+        if not 0 < port_number < 65536:
+            return {'ok': False, 'error': 'Порт ADB должен быть в диапазоне 1–65535.'}
+        with self._adb_lock:
+            self._adb_close_client()
+            client = android_adb.AdbClient(host=host, port=port_number,
+                                           key_dir=os.path.join(self._data_dir(), 'adb'))
+            try:
+                banner = client.connect()
+            except android_adb.AdbAuthError as exc:
+                self._adb_log(f'ADB {host}:{port_number} — не авторизовано: {exc}')
+                return {'ok': False, 'needs_authorization': True, 'error': str(exc)}
+            except android_adb.AdbError as exc:
+                self._adb_log(f'ADB {host}:{port_number} — ошибка: {exc}')
+                return {'ok': False, 'error': str(exc)}
+            try:
+                info = client.device_info()
+            except android_adb.AdbError as exc:
+                info = {'model': '', 'host': f'{host}:{port_number}'}
+                self._adb_log(f'ADB подключён, но getprop не ответил: {exc}')
+            client.last_info = info
+            self.adb_client = client
+            label = info.get('model') or info.get('device') or host
+            self._adb_log(f'ADB подключён: {label} (Android {info.get("android") or "?"}) '
+                          f'— {host}:{port_number}')
+            result = dict(info)
+            result.update({'ok': True, 'connected': True, 'banner': banner[:200]})
+            return result
+
+    def _adb_close_client(self):
+        client = self.adb_client
+        self.adb_client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def adb_disconnect(self):
+        with self._adb_lock:
+            self._adb_close_client()
+        self._adb_progress = {}
+        self._adb_log('ADB отключён')
+        return {'ok': True}
+
+    def adb_pair(self, ip=None, port=None, code=''):
+        """Pair with Android 11+ "Wireless debugging" (needs the adb binary)."""
+        host = self._normalize_ip(ip or '')
+        if not host or not code:
+            return {'ok': False, 'error': 'Нужны IP, порт сопряжения и код с экрана ТВ.'}
+        raw_port = '' if port in (None, '') else str(port).strip()
+        try:
+            port_number = int(raw_port) if raw_port else 0
+        except (TypeError, ValueError):
+            return {'ok': False, 'error': 'Порт сопряжения должен быть числом.'}
+        if port_number <= 0:
+            return {'ok': False, 'error': 'Укажите порт сопряжения с экрана ТВ (например 37711).'}
+        result = android_adb.pair(host, port_number or 0, str(code).strip())
+        self._adb_log(('Сопряжение OK: ' if result.get('ok') else 'Сопряжение не удалось: ')
+                      + (result.get('output') or result.get('error') or ''))
+        return result
+
+    def browse_apk(self):
+        if not self.window:
+            return {'error': 'File picker is not ready.'}
+        try:
+            selected = self.window.create_file_dialog(
+                self.open_dialog_type, allow_multiple=False,
+                file_types=['Android package (*.apk)', 'All files (*.*)'])
+            if not selected:
+                return {'cancelled': True}
+            return {'path': selected[0] if isinstance(selected, (list, tuple)) else selected}
+        except Exception as exc:
+            return {'error': str(exc)}
+
+    def adb_install_apk(self, path=None, launch=False):
+        """Install an APK on the connected Android TV."""
+        with self._adb_lock:
+            client = self.adb_client
+            if client is None or not client.connected:
+                return {'ok': False, 'error': 'Сначала подключитесь к Android TV по ADB.'}
+            selected = path or ''
+            if not selected:
+                picked = self.browse_apk()
+                if picked.get('cancelled'):
+                    return {'ok': False, 'cancelled': True, 'error': ''}
+                if picked.get('error'):
+                    return {'ok': False, 'error': picked['error']}
+                selected = picked.get('path') or ''
+            if not selected or not os.path.isfile(selected):
+                return {'ok': False, 'error': 'Файл APK не найден.'}
+            if not selected.lower().endswith('.apk'):
+                return {'ok': False, 'error': 'Выберите файл .apk'}
+            size = os.path.getsize(selected)
+            if size > 4 * 1024 * 1024 * 1024:
+                return {'ok': False, 'error': 'APK больше 4 ГБ — не поддерживается.'}
+            name = os.path.basename(selected)
+            self._adb_progress_update('install', 0, size, f'Установка {name}')
+            self._adb_log(f'Установка {name} ({size / 1048576:.1f} МБ) …')
+
+            def on_progress(sent, total):
+                self._adb_progress_update('install', sent, total, f'Передача {name}')
+
+            try:
+                result = client.install(selected, launch=bool(launch), progress=on_progress)
+            except android_adb.AdbError as exc:
+                self._adb_progress_update('error', 0, 0, str(exc))
+                self._adb_log(f'Ошибка установки APK: {exc}')
+                return {'ok': False, 'error': str(exc)}
+            except Exception as exc:
+                self._adb_progress_update('error', 0, 0, str(exc))
+                self._adb_log(f'Ошибка установки APK: {exc}')
+                return {'ok': False, 'error': str(exc)}
+            self._adb_progress_update('done' if result.get('ok') else 'error', size, size,
+                                      'Готово' if result.get('ok') else 'Ошибка')
+            outcome = dict(result)
+            outcome['file'] = name
+            if result.get('ok'):
+                tail = result.get('package') or ''
+                self._adb_log(f'APK установлен: {name}' + (f' → {tail}' if tail else ''))
+            else:
+                self._adb_log(f'APK не установлен: {result.get("error") or result.get("output")}')
+            return outcome
+
+    def adb_list_packages(self):
+        with self._adb_lock:
+            client = self.adb_client
+            if client is None or not client.connected:
+                return {'ok': False, 'error': 'Сначала подключитесь к Android TV по ADB.'}
+            try:
+                packages = client.list_packages()
+            except android_adb.AdbError as exc:
+                return {'ok': False, 'error': str(exc)}
+        self._adb_log(f'Приложений установлено: {len(packages)}')
+        return {'ok': True, 'packages': packages}
+
+    def _adb_package_name(self, package):
+        """Android package names are dotted identifiers: reject anything else."""
+        name = (package or '').strip()
+        if not re.match(r'^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$', name):
+            return ''
+        return name
+
+    def adb_uninstall(self, package):
+        package = self._adb_package_name(package)
+        if not package:
+            return {'ok': False, 'error': 'Не выбран корректный пакет для удаления.'}
+        with self._adb_lock:
+            client = self.adb_client
+            if client is None or not client.connected:
+                return {'ok': False, 'error': 'Сначала подключитесь к Android TV по ADB.'}
+            try:
+                result = client.uninstall(package)
+            except android_adb.AdbError as exc:
+                return {'ok': False, 'error': str(exc)}
+        self._adb_log(f'Удаление {package}: ' + ('OK' if result.get('ok') else result.get('error', '')))
+        return result
+
+    def adb_launch(self, package):
+        package = self._adb_package_name(package)
+        if not package:
+            return {'ok': False, 'error': 'Не выбран корректный пакет для запуска.'}
+        with self._adb_lock:
+            client = self.adb_client
+            if client is None or not client.connected:
+                return {'ok': False, 'error': 'Сначала подключитесь к Android TV по ADB.'}
+            try:
+                result = client.launch(package)
+            except android_adb.AdbError as exc:
+                return {'ok': False, 'error': str(exc)}
+        self._adb_log(f'Запуск {package}: ' + ('OK' if result.get('ok') else result.get('error', '')))
+        return result
+
+    def adb_shell(self, command):
+        command = (command or '').strip()
+        if not command:
+            return {'ok': False, 'error': 'Введите команду ADB shell.'}
+        with self._adb_lock:
+            client = self.adb_client
+            if client is None or not client.connected:
+                return {'ok': False, 'error': 'Сначала подключитесь к Android TV по ADB.'}
+            try:
+                output = client.shell(command, timeout=120)
+            except android_adb.AdbError as exc:
+                return {'ok': False, 'error': str(exc)}
+        self._adb_log(f'shell $ {command}')
+        return {'ok': True, 'output': output.strip()}
+
+    def adb_reboot(self, mode=''):
+        with self._adb_lock:
+            client = self.adb_client
+            if client is None or not client.connected:
+                return {'ok': False, 'error': 'Сначала подключитесь к Android TV по ADB.'}
+            try:
+                result = client.reboot(mode or '')
+            except android_adb.AdbError as exc:
+                return {'ok': False, 'error': str(exc)}
+            self._adb_close_client()
+        self._adb_log('Команда перезагрузки Android TV отправлена')
+        return result
