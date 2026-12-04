@@ -488,6 +488,311 @@ def find_browser_app(apps: list[dict] | None) -> dict | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Platform probe + install plan ("what actually works on this TV")
+# ---------------------------------------------------------------------------
+
+PROBE_SERVICES = {
+    'vidaa': MQTT_PORT,        # Hisense / Toshiba VIDAA RemoteNow (MQTT/TLS)
+    'adb': 5555,               # Android TV / Google TV network debugging
+    'roku': 8060,              # Roku ECP
+    'tizen_sdb': 26101,        # Samsung Tizen SDB
+    'tizen_web': 8001,         # Samsung Tizen web inspector
+    'webos': 3000,             # LG webOS Luna / Dev Mode
+}
+
+PLATFORM_LABELS = {
+    'vidaa': 'Hisense / Toshiba VIDAA',
+    'android_tv': 'Android TV / Google TV',
+    'roku': 'Roku TV',
+    'tizen': 'Samsung Tizen',
+    'webos': 'LG webOS',
+    'unknown': 'не определена',
+}
+
+PLATFORM_GUIDANCE = {
+    'vidaa': (
+        'VIDAA не ставит APK: «приложение» здесь — веб-плитка (URL + иконка). '
+        'Набор рабочих каналов зависит от прошивки.'
+    ),
+    'android_tv': (
+        'Android TV / Google TV ставит обычные APK: включите «Отладка по USB/сети» '
+        'и используйте вкладку ANDROID TV · ADB.'
+    ),
+    'roku': 'Roku ставит только каналы из официального магазина — сторонняя установка невозможна.',
+    'tizen': 'Это Samsung Tizen: установка идёт через SDB и подпись сертификатом Samsung, не через VIDAA.',
+    'webos': 'Это LG webOS: установка идёт через Developer Mode и SSH (ares-install), не через VIDAA.',
+    'unknown': (
+        'Службы ТВ не ответили. Проверьте IP и что ПК и ТВ в одной сети; '
+        'для Android TV включите отладку по сети (порт 5555), для VIDAA — включите ТВ.'
+    ),
+}
+
+
+def _tcp_port_open(host: str, port: int, timeout: float = 1.2) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(max(0.2, float(timeout)))
+    try:
+        sock.connect((host, int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def probe_platform(host: str, timeout: float = 1.0, descriptor_timeout: float = 2.0) -> dict:
+    """Identify the TV platform by probing its local services and UPnP descriptor."""
+    clean = (host or '').strip()
+    if not clean:
+        return {
+            'ok': False,
+            'ip': '',
+            'platform': 'unknown',
+            'platform_label': PLATFORM_LABELS['unknown'],
+            'ports': {},
+            'open_ports': [],
+            'error': 'Укажите IP-адрес телевизора.',
+            'hints': [PLATFORM_GUIDANCE['unknown']],
+        }
+
+    ports: dict[str, dict[str, bool]] = {}
+    open_ports: list[int] = []
+    for name, port in PROBE_SERVICES.items():
+        is_open = _tcp_port_open(clean, port, timeout)
+        ports.setdefault(name, {})[str(port)] = is_open
+        if is_open and port not in open_ports:
+            open_ports.append(port)
+
+    info: VidaaTvInfo | None = None
+    try:
+        info = fetch_tv_descriptor(clean, timeout=descriptor_timeout)
+    except Exception:
+        info = None
+
+    vidaa_up = bool(ports.get('vidaa', {}).get(str(MQTT_PORT)))
+    if vidaa_up or (info is not None and info.is_vidaa):
+        platform = 'vidaa'
+    elif ports.get('adb', {}).get('5555'):
+        platform = 'android_tv'
+    elif ports.get('roku', {}).get('8060'):
+        platform = 'roku'
+    elif ports.get('tizen_sdb', {}).get('26101') or ports.get('tizen_web', {}).get('8001'):
+        platform = 'tizen'
+    elif ports.get('webos', {}).get('3000'):
+        platform = 'webos'
+    else:
+        platform = 'unknown'
+
+    hints = [PLATFORM_GUIDANCE[platform]]
+    if platform == 'unknown' and info is not None:
+        hints.append(f'UPnP-описание ответило: {info.friendly_name or info.ip}. Службы управления закрыты.')
+    if platform == 'vidaa' and not info:
+        hints.append('MQTT-порт 36669 открыт, но UPnP-описание не ответило — модель определить не удалось.')
+
+    return {
+        'ok': True,
+        'ip': clean,
+        'platform': platform,
+        'platform_label': PLATFORM_LABELS[platform],
+        'ports': ports,
+        'open_ports': open_ports,
+        'model': info.model_name if info else '',
+        'friendly_name': (info.friendly_name or info.ip) if info else '',
+        'brand': info.brand if info else '',
+        'manufacturer': info.manufacturer if info else '',
+        'transport_protocol': info.transport_protocol if info else None,
+        'is_vidaa_descriptor': bool(info and info.is_vidaa),
+        'hints': hints,
+    }
+
+
+def _bridge_state(tv_probe: dict | None) -> str:
+    """'yes' / 'no' / 'unknown' — are Hisense browser install APIs reachable in the TV browser."""
+    if not isinstance(tv_probe, dict) or not tv_probe:
+        return 'unknown'
+    flags = [tv_probe.get('hasHiUtils'), tv_probe.get('hasInstallApp')]
+    present = [bool(v) for v in flags if v is not None]
+    if not present:
+        return 'unknown'
+    return 'yes' if any(present) else 'no'
+
+
+def build_install_plan(
+    *,
+    platform: str,
+    paired: bool,
+    tv_probe: dict | None = None,
+    portal_url: str = '',
+    bridge_url: str = 'https://vidaahub.com/',
+) -> dict:
+    """Pick the install channel that actually works for a given TV and platform.
+
+    Returns the full channel list, the recommended channel and short RU steps.
+    Pure function: no network, no side effects (safe to unit-test).
+    """
+    clean_platform = (platform or 'unknown').strip().lower()
+    if clean_platform not in PLATFORM_LABELS:
+        clean_platform = 'unknown'
+    bridge = _bridge_state(tv_probe)
+    model = ''
+    if isinstance(tv_probe, dict):
+        model = str(tv_probe.get('model') or '')
+    portal = (portal_url or '').strip()
+
+    def channel(cid: str, title: str, available: str, note: str) -> dict:
+        return {'id': cid, 'title': title, 'available': available, 'note': note}
+
+    channels: list[dict] = []
+    steps: list[str] = []
+
+    if clean_platform == 'android_tv':
+        recommended = 'adb_apk'
+        channels = [
+            channel('adb_apk', 'APK через ADB', 'yes',
+                    'Настройки ТВ → Для разработчиков → Отладка по USB/сети, затем вкладка ANDROID TV · ADB.'),
+            channel('official_store', 'Google Play на ТВ', 'yes', 'Обычные приложения ставятся из Play Store на самом ТВ.'),
+        ]
+        steps = [
+            'На ТВ: Настройки → Система → О телевизоре → 7 раз нажать «Сборка» (режим разработчика).',
+            'Настройки → Приложения → Безопасность → Разрешить установку из неизвестных источников.',
+            'Настройки → Для разработчиков → Отладка по USB/сети (Debug over network) — включить.',
+            'В NEON: вкладка ANDROID TV · ADB → SCAN → выбрать ТВ → подключиться и установить APK.',
+        ]
+    elif clean_platform == 'roku':
+        recommended = 'official_store'
+        channels = [
+            channel('official_store', 'Магазин Roku', 'yes', 'Roku ставит только свои каналы.'),
+            channel('bookmark', 'Внешняя приставка / Cast', 'yes', 'Рабочий обход — Chromecast, Fire TV или приставка Android TV в HDMI.'),
+        ]
+        steps = [
+            'Roku не принимает сторонние приложения — установка APK/плиток невозможна.',
+            'Используйте официальный магазин каналов либо подключите приставку (Google TV / Fire TV) в HDMI.',
+        ]
+    elif clean_platform == 'tizen':
+        recommended = 'samsung'
+        channels = [channel('samsung', 'Samsung: SDB + подпись', 'yes', 'Это не VIDAA — используйте страницу Samsung в NEON.')]
+        steps = ['Откройте в NEON вкладку Samsung: Developer Mode, SDB и установка WGT.']
+    elif clean_platform == 'webos':
+        recommended = 'webos'
+        channels = [channel('webos', 'LG: Developer Mode + SSH', 'yes', 'Это не VIDAA — используйте страницу LG в NEON.')]
+        steps = ['Откройте в NEON вкладку LG: Developer Mode, SSH и установка IPK.']
+    elif clean_platform == 'vidaa':
+        if not paired:
+            recommended = 'pair'
+            channels = [
+                channel('pair', 'Сопряжение по PIN', 'yes', 'Телевизор покажет 4 цифры — введите их в NEON.'),
+                channel('bookmark', 'Закладка в Браузере ТВ', 'yes', 'Работает без сопряжения и без установки.'),
+            ]
+            steps = [
+                'Введите IP ТВ (кнопка «Найти» находит его по SSDP).',
+                'Нажмите «Подключить (PIN)» и введите 4 цифры с экрана ТВ.',
+                'После сопряжения нажмите «Подобрать способ установки» — NEON проверит каналы.',
+            ]
+        elif bridge == 'yes':
+            recommended = 'tv_browser_bridge'
+            channels = [
+                channel('tv_browser_bridge', 'Установка из Браузера ТВ (мост vidaahub)', 'yes',
+                        'Страница ТВ получает доступ к Hisense-API и ставит плитку в обход MQTT-запрета.'),
+                channel('mqtt_tile', 'Плитка через MQTT', 'yes', 'Быстрее, но на новых прошивках часто отклоняется.'),
+                channel('bookmark', 'Закладка в Браузере ТВ', 'yes', 'Без установки: страница открывается из браузера.'),
+            ]
+            steps = [
+                f'Откройте на ТВ наш установщик: {portal or "адрес портала NEON"} — библиотека Hisense-API уже доступна.',
+                'На странице нажмите «Установить плитку (LAN)».',
+                'Полностью выключите ТВ из розетки на 10 секунд и включите снова — плитка появится в конце списка приложений.',
+            ]
+        elif bridge == 'no':
+            recommended = 'bookmark'
+            channels = [
+                channel('bookmark', 'Закладка в Браузере ТВ', 'yes',
+                        'Прошивка закрыла установку (permission check) — этот способ работает всегда.'),
+                channel('mqtt_tile', 'Плитка через MQTT', 'yes', 'Ещё можно попробовать: плитка ставится мимо браузера.'),
+                channel('tv_browser_bridge', 'Установка из Браузера ТВ (мост vidaahub)', 'no',
+                        'ТВ сообщил, что Hisense-API установки недоступны (hasHiUtils/hasInstallApp = нет).'),
+            ]
+            steps = [
+                'Откройте в Браузере ТВ адрес портала NEON и добавьте страницу в закладки — приложение будет запускаться оттуда.',
+                'Если нужна именно плитка в меню — нажмите «Установить плитку» (MQTT); при отказе прошивки плитку не создать.',
+                'Для постоянной плитки на новых прошивках нужен официальный магазин VIDAA либо приставка Android TV.',
+            ]
+        else:
+            recommended = 'mqtt_tile'
+            channels = [
+                channel('mqtt_tile', 'Плитка через MQTT', 'yes', 'Основной путь: плитка регистрируется через канал пульта.'),
+                channel('tv_browser_bridge', 'Установка из Браузера ТВ (мост vidaahub)', 'unknown',
+                        'Проверяется на странице установщика: ТВ сам сообщит, доступны ли Hisense-API.'),
+                channel('bookmark', 'Закладка в Браузере ТВ', 'yes', 'Резерв: работает без установки.'),
+            ]
+            steps = [
+                'Нажмите «Установить» в карточке приложения (Belet / Alem TV / MSB Callback).',
+                'Если ТВ не подтвердит плитку — откройте установщик в Браузере ТВ и нажмите «Установить плитку (LAN)».',
+                'Не помогло — добавьте страницу в закладки браузера: это работает на любой прошивке.',
+            ]
+    else:
+        recommended = 'probe'
+        channels = [
+            channel('probe', 'Проверить ТВ', 'unknown', 'Службы ТВ не ответили — сначала нужен рабочий IP и сеть.'),
+            channel('bookmark', 'Закладка в Браузере ТВ', 'unknown', 'Если это VIDAA — работает всегда.'),
+            channel('adb_apk', 'APK через ADB', 'unknown', 'Если это Android TV — включите отладку по сети.'),
+        ]
+        steps = [
+            'Проверьте IP телевизора (Настройки → Сеть) и что ПК с ним в одной подсети.',
+            'Повторите проверку; для Android TV включите «Отладку по сети», для VIDAA — просто включите ТВ.',
+        ]
+
+    verdict = PLATFORM_GUIDANCE[clean_platform]
+    recommended_entry = next((c for c in channels if c['id'] == recommended), None)
+    if recommended_entry is not None and recommended != 'probe':
+        verdict = verdict + ' Рекомендуется: ' + recommended_entry['title'] + '.'
+
+    summary_lines = [
+        f'Платформа: {PLATFORM_LABELS[clean_platform]}' + (f' · {model}' if model else ''),
+        'Каналы: ' + ', '.join(f"{c['title']} [{c['available']}]" for c in channels),
+        'Рекомендация: ' + (recommended_entry['title'] if recommended_entry else recommended),
+        'Шаги:',
+    ] + [f'{i}. {s}' for i, s in enumerate(steps, 1)]
+
+    return {
+        'platform': clean_platform,
+        'platform_label': PLATFORM_LABELS[clean_platform],
+        'model': model,
+        'paired': bool(paired),
+        'bridge': bridge,
+        'recommended': recommended,
+        'recommended_title': (recommended_entry or {}).get('title', ''),
+        'channels': channels,
+        'steps': steps,
+        'verdict': verdict,
+        'summary': '\n'.join(summary_lines),
+    }
+
+
+def tile_guidance(*, confirmed: bool, launched_via: str = '') -> tuple[str, str]:
+    """(next_step, human RU guidance) for a finished tile install."""
+    if confirmed:
+        return (
+            'done',
+            'Плитка добавлена в список приложений ТВ. Если её не видно на главном экране — '
+            'полностью выключите ТВ из розетки на 10 секунд и включите снова.',
+        )
+    if launched_via == 'tv_browser':
+        return (
+            'tv_browser',
+            'Плитку ТВ не подтвердил, но страница открыта во встроенном Браузере ТВ — это работает без установки. '
+            'Добавьте страницу в закладки браузера, чтобы открывать её снова.',
+        )
+    return (
+        'blocked',
+        'ТВ не подтвердил установку плитки: прошивка отклонила установку по MQTT. '
+        'Рабочие варианты: 1) «Подобрать способ установки» → установка из Браузера ТВ через мост vidaahub; '
+        '2) закладка в Браузере ТВ (работает всегда); 3) для Android/Google TV — APK по ADB.',
+    )
+
+
 def resolve_vidaa_key(key: str) -> str:
     raw = (key or '').strip()
     if not raw:
@@ -1527,7 +1832,8 @@ class HisenseController:
         icon_url: str = '',
         wait_confirm: bool = True,
         auto_launch: bool = False,
-        poll_delays: tuple[float, float] = (1.5, 3.5),
+        poll_delays: tuple[float, ...] = (1.5, 3.5),
+        reinstall_on_miss: bool = False,
     ) -> dict:
         clean_url = validate_app_url(url)
         clean_id = sanitize_app_id(app_id, title)
@@ -1543,14 +1849,29 @@ class HisenseController:
             confirmed = False
             matched_tile: dict | None = None
             apps: list[dict] = []
+            diagnostics: dict = {'rounds': 0, 'installs_sent': 1, 'listed': 0, 'matching': []}
             if wait_confirm:
-                time.sleep(poll_delays[0])
-                for attempt in range(2):
+                delays = tuple(float(d) for d in (poll_delays or ())) or (1.5, 3.5)
+                for attempt, delay in enumerate(delays):
+                    if delay > 0:
+                        time.sleep(delay)
+                    if attempt > 0 and reinstall_on_miss and not confirmed:
+                        # Some firmwares drop the first install while the launcher is still booting.
+                        cli.publish(
+                            topics['ui'] + 'actions/uievent',
+                            install_payload(clean_id, clean_title, clean_url, icon_url or ''),
+                        )
+                        diagnostics['installs_sent'] += 1
                     since = len(cli.messages)
                     cli.publish(topics['ui'] + 'actions/applist', '0')
                     raw = cli.wait_for('ui_service/data/applist', 6.0, since)
                     apps = parse_applist(raw) or []
-                    allow_hidden = (attempt == 1)
+                    diagnostics['rounds'] = attempt + 1
+                    diagnostics['listed'] = len(apps)
+                    diagnostics['matching'] = [
+                        item.get('appId') for item in apps if str(item.get('appId')).lower() == clean_id.lower()
+                    ]
+                    allow_hidden = attempt >= 1
                     for item in apps:
                         if tile_matches_request(item, clean_id, clean_url, allow_hidden_url=allow_hidden):
                             matched_tile = item
@@ -1558,8 +1879,6 @@ class HisenseController:
                             break
                     if confirmed:
                         break
-                    if attempt == 0 and poll_delays[1] > 0:
-                        time.sleep(poll_delays[1])
             launched = False
             launched_via = ''
             launch_skipped_reason = ''
@@ -1624,21 +1943,26 @@ class HisenseController:
                     {'appId': browser.get('appId'), 'url': browser.get('url'), 'storeType': browser.get('storeType')}
                     if browser else None
                 ),
+                'diagnostics': diagnostics,
             }
 
         res = self._run_authenticated(host, op)
+        next_step, guidance = tile_guidance(
+            confirmed=bool(res.get('confirmed')),
+            launched_via=str(res.get('launched_via') or ''),
+        )
+        res['next_step'] = next_step
+        res['guidance'] = guidance
         if res['confirmed']:
             self._log(f'Плитка «{clean_title}» ({clean_id}) подтверждена в списке приложений ТВ')
+            self._log(guidance)
         else:
-            if res.get('launched_via') == 'tv_browser':
-                self._log(
-                    f'Плитка «{clean_title}» не добавлена в applist по MQTT, но страница открыта через встроенный Браузер ТВ'
-                )
-            else:
-                self._log(
-                    f'ТВ не подтвердил установку плитки «{clean_title}» по MQTT '
-                    '(чтобы избежать чёрного экрана, автозапуск отменён; откройте «Браузер ТВ» или /vidaa/selfinstall.html)'
-                )
+            diag = res.get('diagnostics') or {}
+            self._log(
+                f'ТВ не подтвердил плитку «{clean_title}»: опросов {diag.get("rounds", 0)}, '
+                f'приложений в ответе {diag.get("listed", 0)}, отправок установки {diag.get("installs_sent", 1)}'
+            )
+            self._log(guidance)
         return res
 
     def open_browser_url(self, host: str, url: str) -> dict:

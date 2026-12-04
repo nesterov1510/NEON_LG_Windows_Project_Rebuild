@@ -6285,6 +6285,57 @@ class Api:
             'last_tv_probe': self._hisense_portal.last_tv_probe,
         }
 
+    def probe_hisense_platform(self, ip=None):
+        """Identify what the TV actually is (VIDAA / Android TV / Roku ...) and its install channels."""
+        host = self._resolve_hisense_ip(ip)
+        try:
+            probe = hisense_vidaa.probe_platform(host)
+        except Exception as exc:
+            self._hisense_log(f'Ошибка проверки платформы {host}: {exc}')
+            return {
+                'ok': False,
+                'ip': host,
+                'platform': 'unknown',
+                'platform_label': hisense_vidaa.PLATFORM_LABELS['unknown'],
+                'error': str(exc),
+                'hints': [],
+            }
+        sess = self._hisense_store.get(host) if host else None
+        probe['paired'] = bool(sess and sess.is_paired)
+        probe['auth_profile'] = (sess.auth_profile if sess else '') or ''
+        label = probe.get('platform_label') or probe.get('platform')
+        model = probe.get('model') or ''
+        self._hisense_log(f'[PLATFORM] {host}: {label}' + (f' · {model}' if model else ''))
+        for line in probe.get('hints') or []:
+            self._hisense_log('[PLATFORM] ' + line)
+        return probe
+
+    def hisense_install_plan(self, ip=None):
+        """Tell the user which install method works on this particular TV, and why."""
+        host = self._resolve_hisense_ip(ip)
+        probe = self.probe_hisense_platform(host)
+        try:
+            status = self.get_hisense_status(host)
+        except Exception:
+            status = {}
+        tv_probe = getattr(self._hisense_portal, 'last_tv_probe', None) or {}
+        portal_url = str(status.get('short_url') or status.get('portal_url') or '')
+        plan = hisense_vidaa.build_install_plan(
+            platform=probe.get('platform') or 'unknown',
+            paired=bool(probe.get('paired')),
+            tv_probe=tv_probe,
+            portal_url=portal_url,
+        )
+        plan['ip'] = host
+        plan['probe'] = probe
+        plan['tv_probe'] = tv_probe
+        plan['status'] = status
+        plan['portal_url'] = portal_url
+        plan['lines'] = plan.get('summary', '').splitlines()
+        for line in plan['lines']:
+            self._hisense_log('[PLAN] ' + line)
+        return plan
+
     def start_hisense_pairing(self, ip=None, auth_profile=None):
         host = self._resolve_hisense_ip(ip)
         if not host:
@@ -6363,6 +6414,8 @@ class Api:
                 app_url,
                 icon_url=icon,
                 auto_launch=bool(launch),
+                poll_delays=(2.0, 4.5, 6.0),
+                reinstall_on_miss=True,
             )
             res['mode'] = clean_mode
             if getattr(self._hisense_portal, '_firewall_warnings', None):
@@ -6425,6 +6478,8 @@ class Api:
                 app_url,
                 icon_url=icon,
                 auto_launch=bool(launch),
+                poll_delays=(2.0, 4.5, 6.0),
+                reinstall_on_miss=True,
             )
             res['mode'] = clean_mode
             res['portal'] = portal
@@ -6489,6 +6544,8 @@ class Api:
                 app_url,
                 icon_url=icon,
                 auto_launch=bool(launch),
+                poll_delays=(2.0, 4.5, 6.0),
+                reinstall_on_miss=True,
             )
             res['mode'] = clean_mode
             if getattr(self._hisense_portal, '_firewall_warnings', None):
@@ -6532,7 +6589,8 @@ class Api:
         })
         try:
             return self._hisense_ctrl.install_tile(
-                host, clean_id, clean_title, clean_url, icon_url=clean_icon, auto_launch=bool(launch)
+                host, clean_id, clean_title, clean_url, icon_url=clean_icon,
+                auto_launch=bool(launch), poll_delays=(2.0, 4.5, 6.0), reinstall_on_miss=True,
             )
         except Exception as exc:
             self._hisense_log(f'Ошибка установки кастомного приложения на {host}: {exc}')

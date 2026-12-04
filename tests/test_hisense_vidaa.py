@@ -830,3 +830,198 @@ def test_portal_dual_port_ip_refresh_and_diagnose(monkeypatch, tmp_path):
         assert 'lines' in res and 'urls' in res
     finally:
         api.close()
+
+
+def test_probe_platform_detects_vidaa_android_and_unknown(monkeypatch):
+    info = hisense_vidaa.VidaaTvInfo(
+        ip='192.168.1.50', friendly_name='Hisense 55A7GQ', model_name='55A7GQ',
+        brand='his', transport_protocol=3300, is_vidaa=True,
+    )
+
+    def fake_descriptor(ip, timeout=2.0):
+        return info
+
+    monkeypatch.setattr(hisense_vidaa, 'fetch_tv_descriptor', fake_descriptor)
+    monkeypatch.setattr(
+        hisense_vidaa, '_tcp_port_open',
+        lambda host, port, timeout=1.0: port in (hisense_vidaa.MQTT_PORT, 5555),
+    )
+    probe = hisense_vidaa.probe_platform('192.168.1.50')
+    assert probe['ok'] is True
+    assert probe['platform'] == 'vidaa'
+    assert probe['platform_label'] == 'Hisense / Toshiba VIDAA'
+    assert probe['model'] == '55A7GQ'
+    assert probe['brand'] == 'his'
+    assert probe['hints']
+
+    monkeypatch.setattr(hisense_vidaa, 'fetch_tv_descriptor', lambda ip, timeout=2.0: None)
+    monkeypatch.setattr(
+        hisense_vidaa, '_tcp_port_open',
+        lambda host, port, timeout=1.0: port == 5555,
+    )
+    android = hisense_vidaa.probe_platform('192.168.1.60')
+    assert android['platform'] == 'android_tv'
+    assert android['open_ports'] == [5555]
+
+    monkeypatch.setattr(hisense_vidaa, '_tcp_port_open', lambda host, port, timeout=1.0: False)
+    unknown = hisense_vidaa.probe_platform('192.168.1.70')
+    assert unknown['platform'] == 'unknown'
+    assert unknown['open_ports'] == []
+
+    empty = hisense_vidaa.probe_platform('   ')
+    assert empty['ok'] is False and empty['platform'] == 'unknown'
+
+
+def test_build_install_plan_picks_a_working_channel():
+    unpaired = hisense_vidaa.build_install_plan(platform='vidaa', paired=False)
+    assert unpaired['recommended'] == 'pair'
+    assert {c['id'] for c in unpaired['channels']} >= {'pair', 'bookmark'}
+    assert unpaired['steps'] and unpaired['summary']
+
+    bridged = hisense_vidaa.build_install_plan(
+        platform='vidaa', paired=True, tv_probe={'hasHiUtils': True}, portal_url='http://192.168.1.2:18880/'
+    )
+    assert bridged['bridge'] == 'yes'
+    assert bridged['recommended'] == 'tv_browser_bridge'
+    assert '192.168.1.2:18880' in bridged['steps'][0]
+
+    blocked = hisense_vidaa.build_install_plan(
+        platform='vidaa', paired=True,
+        tv_probe={'hasHiUtils': False, 'hasInstallApp': False},
+    )
+    assert blocked['bridge'] == 'no'
+    assert blocked['recommended'] == 'bookmark'
+    bridge_channel = next(c for c in blocked['channels'] if c['id'] == 'tv_browser_bridge')
+    assert bridge_channel['available'] == 'no'
+    assert any('закладк' in s.lower() for s in blocked['steps'])
+
+    unknown_bridge = hisense_vidaa.build_install_plan(platform='vidaa', paired=True)
+    assert unknown_bridge['bridge'] == 'unknown'
+    assert unknown_bridge['recommended'] == 'mqtt_tile'
+
+    android = hisense_vidaa.build_install_plan(platform='android_tv', paired=False)
+    assert android['recommended'] == 'adb_apk'
+    assert any('ADB' in s for s in android['steps'])
+
+    roku = hisense_vidaa.build_install_plan(platform='roku', paired=False)
+    assert roku['recommended'] == 'official_store'
+
+    for platform in ('tizen', 'webos', 'unknown', ''):
+        plan = hisense_vidaa.build_install_plan(platform=platform, paired=False)
+        assert plan['recommended'] in ('samsung', 'webos', 'probe')
+        assert plan['channels'] and plan['steps']
+
+
+def test_install_tile_retries_install_and_reports_next_step(tmp_path, monkeypatch):
+    monkeypatch.setenv('APPDATA', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    broker = _MockVidaaBroker(
+        tmp_path,
+        apps=[{'appId': '16', 'name': 'TV Browser', 'url': 'url16', 'storeType': 100}],
+        ignore_app_install=True,
+    )
+    monkeypatch.setattr(hisense_vidaa, 'MQTT_PORT', broker.port)
+    monkeypatch.setattr(hisense_vidaa, 'fetch_tv_descriptor', lambda ip, timeout=2.0: hisense_vidaa.VidaaTvInfo(
+        ip=ip, friendly_name='Hisense VIDAA', model_name='55A7GQ', brand='his',
+        transport_protocol=3300, is_vidaa=True, tv_ts=1700000000,
+    ))
+    logs = []
+    try:
+        store = hisense_vidaa.HisenseSessionStore(str(tmp_path / 'hisense_sessions.json'))
+        ctrl = hisense_vidaa.HisenseController(store, logs.append)
+        paired = ctrl.start_pairing('127.0.0.1', auth_profile='modern')
+        assert ctrl.confirm_pairing(paired['pairing_id'], '4821')['ok'] is True
+
+        res = ctrl.install_tile(
+            '127.0.0.1', 'tm.belet.vidaa', 'Belet', 'http://192.168.1.2:18880/apps/belet/',
+            auto_launch=False, poll_delays=(0.02, 0.02, 0.02), reinstall_on_miss=True,
+        )
+        assert res['ok'] is True
+        assert res['confirmed'] is False
+        assert res['next_step'] == 'blocked'
+        assert 'закладк' in res['guidance'].lower() or 'мост' in res['guidance'].lower()
+        assert res['diagnostics']['rounds'] == 3
+        assert res['diagnostics']['installs_sent'] == 3
+        installs = [p for t, p in broker.received if t.endswith('/actions/uievent')]
+        assert len(installs) == 3
+        assert any('[HIS]' in ln or 'закладк' in ln.lower() or 'мост' in ln.lower() for ln in logs)
+    finally:
+        broker.close()
+
+
+def test_install_tile_confirmed_reports_done_and_power_cycle(tmp_path, monkeypatch):
+    monkeypatch.setenv('APPDATA', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    broker = _MockVidaaBroker(tmp_path)
+    monkeypatch.setattr(hisense_vidaa, 'MQTT_PORT', broker.port)
+    monkeypatch.setattr(hisense_vidaa, 'fetch_tv_descriptor', lambda ip, timeout=2.0: hisense_vidaa.VidaaTvInfo(
+        ip=ip, friendly_name='Hisense VIDAA', model_name='55A7GQ', brand='his',
+        transport_protocol=3300, is_vidaa=True, tv_ts=1700000000,
+    ))
+    try:
+        store = hisense_vidaa.HisenseSessionStore(str(tmp_path / 'hisense_sessions.json'))
+        ctrl = hisense_vidaa.HisenseController(store, lambda _m: None)
+        paired = ctrl.start_pairing('127.0.0.1', auth_profile='modern')
+        assert ctrl.confirm_pairing(paired['pairing_id'], '4821')['ok'] is True
+
+        res = ctrl.install_tile(
+            '127.0.0.1', 'stremiodebug', 'Stremio', 'https://example.com/app/',
+            auto_launch=False, poll_delays=(0.02,), reinstall_on_miss=True,
+        )
+        assert res['confirmed'] is True
+        assert res['status'] == 'installed'
+        assert res['next_step'] == 'done'
+        assert 'розетк' in res['guidance']
+        assert res['diagnostics']['installs_sent'] == 1
+    finally:
+        broker.close()
+
+
+def test_core_hisense_install_plan_uses_probe_and_tv_browser_probe(tmp_path, monkeypatch):
+    monkeypatch.setenv('APPDATA', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    api = Api()
+    try:
+        monkeypatch.setattr(api, 'probe_hisense_platform', lambda ip=None: {
+            'ok': True, 'ip': '192.168.1.50', 'platform': 'vidaa',
+            'platform_label': 'Hisense / Toshiba VIDAA', 'model': '55A7GQ',
+            'paired': True, 'hints': [],
+        })
+        monkeypatch.setattr(api, 'get_hisense_status', lambda ip=None: {
+            'portal_url': 'http://192.168.1.2:18880/', 'short_url': 'http://n.1.2/',
+        })
+        api._hisense_portal.last_tv_probe = {
+            'page': 'selfinstall', 'model': '55A7GQ', 'hasHiUtils': True, 'hasInstallApp': False,
+        }
+        plan = api.hisense_install_plan('192.168.1.50')
+        assert plan['platform'] == 'vidaa'
+        assert plan['bridge'] == 'yes'
+        assert plan['recommended'] == 'tv_browser_bridge'
+        assert plan['lines'] and plan['summary']
+
+        api._hisense_portal.last_tv_probe = {'hasHiUtils': False, 'hasInstallApp': False}
+        blocked = api.hisense_install_plan('192.168.1.50')
+        assert blocked['recommended'] == 'bookmark'
+        assert any('закладк' in line.lower() for line in blocked['lines'])
+    finally:
+        api.close()
+
+
+def test_install_plan_is_wired_into_desktop_ui_and_docs():
+    app_src = (ROOT / 'app_legacy.py').read_text(encoding='utf-8')
+    assert "self.btn_his_plan.setObjectName('NormalBtn')" in app_src
+    assert 'def his_run_plan' in app_src
+    assert 'hisense_install_plan' in app_src
+    assert 'self.his_plan_lbl.setVisible(False)' in app_src
+
+    tr_src = (ROOT / 'ui_qt.py').read_text(encoding='utf-8')
+    assert tr_src.count("'his_btn_plan'") == 2  # EN + RU
+    assert "'his_btn_plan': 'Подобрать способ установки'" in tr_src
+
+    doc = (ROOT / 'docs' / 'hisense-vidaa.md').read_text(encoding='utf-8')
+    assert 'Подобрать способ установки' in doc
+    assert 'client request permission check error' in doc
+    assert 'ANDROID TV' in doc
+
+    readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+    assert 'docs/hisense-vidaa.md' in readme

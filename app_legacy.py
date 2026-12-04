@@ -1536,6 +1536,19 @@ class NeonWindow(QMainWindow):
         row_conn.addWidget(self.btn_his_forget, 1)
         l1.addLayout(row_conn)
 
+        self.btn_his_plan = QPushButton()
+        self.btn_his_plan.setObjectName('NormalBtn')
+        self.btn_his_plan.setCursor(Qt.PointingHandCursor)
+        self.btn_his_plan.clicked.connect(self.his_run_plan)
+        l1.addWidget(self.btn_his_plan)
+
+        self.his_plan_lbl = QLabel()
+        self.his_plan_lbl.setObjectName('HintLabel')
+        self.his_plan_lbl.setWordWrap(True)
+        self.his_plan_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.his_plan_lbl.setVisible(False)
+        l1.addWidget(self.his_plan_lbl)
+
         self.his_pin_wrap = QFrame()
         self.his_pin_wrap.setStyleSheet('background:#0c171d;border:1px solid #2b6e52;border-radius:10px;')
         pw_lay = QVBoxLayout(self.his_pin_wrap)
@@ -3574,6 +3587,7 @@ class NeonWindow(QMainWindow):
         self.his_hint_pair.setText(self.t('his_hint_pair'))
         self.btn_his_pair.setText(self.t('his_btn_pair'))
         self.btn_his_forget.setText(self.t('his_btn_forget'))
+        self.btn_his_plan.setText(self.t('his_btn_plan'))
         self.his_lbl_pin.setText(self.t('his_lbl_pin'))
         self.btn_his_confirm_pin.setText(self.t('his_btn_confirm_pin'))
         self.btn_his_cancel_pin.setText(self.t('his_btn_cancel_pin'))
@@ -6358,6 +6372,29 @@ class NeonWindow(QMainWindow):
         mode = self.his_cb_mode_combo.currentData()
         self.his_cb_url_wrap.setVisible(mode == 'custom_url')
 
+    def his_run_plan(self):
+        ip = self.his_ip.text().strip()
+
+        def done(r):
+            if not isinstance(r, dict):
+                return
+            summary = str(r.get('summary') or '').strip()
+            if summary:
+                self.his_plan_lbl.setText(summary)
+                self.his_plan_lbl.setVisible(True)
+            for line in r.get('lines') or []:
+                self.log('[HIS] ' + str(line), 'info')
+            if r.get('ok') is False and r.get('error'):
+                self.toast.show_toast(str(r['error']), 'warn')
+                return
+            rec = str(r.get('recommended_title') or r.get('recommended') or '')
+            self.toast.show_toast(
+                (f'Рабочий способ: {rec}' if self.lang == 'ru' else f'Working method: {rec}'),
+                'info',
+            )
+
+        self._run_async('his', lambda: self.api.hisense_install_plan(ip), done, 'Подбор способа установки')
+
     def his_scan(self):
         def done(r):
             devs = r.get('devices') or []
@@ -6430,6 +6467,10 @@ class NeonWindow(QMainWindow):
             return
         for w in (r.get('warnings') or []):
             self.log('[!] ' + w, 'bad')
+        if r.get('guidance'):
+            self.log('[HIS] ' + str(r.get('guidance')), 'info' if r.get('confirmed') else 'warn')
+            self.his_plan_lbl.setText(str(r.get('guidance')))
+            self.his_plan_lbl.setVisible(True)
         if not r.get('ok'):
             return
         if r.get('mode') == 'tv_flash':
