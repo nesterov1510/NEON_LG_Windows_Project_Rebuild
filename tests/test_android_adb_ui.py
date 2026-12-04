@@ -5,6 +5,8 @@ from pathlib import Path
 from core import Api
 
 ROOT = Path(__file__).resolve().parents[1]
+QT_APP = (ROOT / 'app_legacy.py').read_text(encoding='utf-8')
+QT_STRINGS = (ROOT / 'ui_qt.py').read_text(encoding='utf-8')
 HTML = (ROOT / 'ui.html').read_text(encoding='utf-8')
 SCRIPT = HTML[HTML.index('<script>'):]
 MARKER = '/* ---------------- ANDROID TV / ADB ---------------- */'
@@ -81,3 +83,58 @@ def test_pairing_help_mentions_the_adb_binary():
     page = page[:page.index('</section>')]
     assert 'Сопряжение' in page or 'СОПРЯЖЕНИЕ' in page
     assert 'adb install' in page.replace('&nbsp;', ' ') or 'apt install adb' in page
+
+
+# --------------------------------------------------------------------------
+# PyQt edition (Windows 8.1 / 10 / 11 installer) — checked at source level so
+# the Linux job catches regressions even where PyQt5 cannot be imported.
+# --------------------------------------------------------------------------
+AND_TR_KEY = 'page_and_title'
+
+
+def test_pyqt_edition_builds_the_android_page():
+    assert 'self._build_android_page()' in QT_APP
+    assert 'def _build_android_page(self):' in QT_APP
+    assert "self._build_samsung_apps_page()\n        self._build_android_page()" in QT_APP
+
+
+def test_pyqt_edition_registers_the_eighth_tab():
+    assert "icons = ['▣', '◈', '◆', '◉', '✦', '☎', '⊞', '▤']" in QT_APP
+    assert 'for vis_idx in (0, 1, 6, 2, 7, 3, 4, 5):' in QT_APP
+    assert "self.tab_buttons[7].setText('▤   ' + self.t('nav_and'))" in QT_APP
+    assert "('page_and_title', 'page_and_sub')," in QT_APP
+    assert 'if index == 7:' in QT_APP
+
+
+def test_pyqt_edition_handlers_and_state_exist():
+    for handler in ('adb_scan', 'adb_connect', 'adb_disconnect', 'adb_info', 'adb_pair',
+                    'adb_browse_apk', 'adb_install', 'adb_refresh_apps', 'adb_launch_app',
+                    'adb_uninstall_app', 'adb_reboot', 'adb_shell_run'):
+        assert '    def %s(self' % handler in QT_APP, handler
+    assert 'self.and_busy = False' in QT_APP
+    assert "if channel == 'and' and self.and_busy:" in QT_APP
+    assert 'self.and_term.append_line(line, kind=kind)' in QT_APP
+    assert 'self._adb_render_progress(self.api.adb_progress() or {})' in QT_APP
+
+
+def test_pyqt_edition_remembers_the_address():
+    assert "self.settings.get('adb_ip', '192.168.1.102')" in QT_APP
+    assert "'adb_ip': self.and_ip.text().strip()" in QT_APP
+
+
+def test_pyqt_strings_are_translated_in_both_languages():
+    keys = ('nav_and', 'page_and_title', 'page_and_sub', 'card_and_conn', 'card_and_apk',
+            'btn_and_connect', 'btn_and_install', 'btn_and_uninstall_app', 'lbl_and_shell',
+            'hint_and_conn', 'and_status_idle')
+    for key in keys:
+        assert QT_STRINGS.count("'%s':" % key) == 2, 'key %s must exist for EN and RU' % key
+
+
+def test_every_pyqt_string_used_by_the_page_is_translated():
+    used = set(re.findall(r"self\.t\('(\w+)'\)", QT_APP))
+    assert 'nav_and' in used
+    # The page header keys are used through the titles table, not through t().
+    assert "('page_and_title', 'page_and_sub')," in QT_APP
+    for key in sorted(used):
+        if key.startswith(('and_', 'btn_and', 'lbl_and', 'card_and', 'hint_and', 'nav_and', 'page_and')):
+            assert QT_STRINGS.count("'%s':" % key) == 2, key

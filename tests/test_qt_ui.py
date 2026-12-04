@@ -45,7 +45,7 @@ def test_qt_window_tabs_i18n_and_auth_visibility(qt_app, tmp_path, monkeypatch):
     win.show()
     qt_app.processEvents()
 
-    assert win.stack.count() == 7
+    assert win.stack.count() == 8
     assert win.current_tab == 0
     assert not win.windowIcon().isNull()
 
@@ -63,6 +63,9 @@ def test_qt_window_tabs_i18n_and_auth_visibility(qt_app, tmp_path, monkeypatch):
     win.switch_tab(6)
     assert win.current_tab == 6
     assert 'SAMSUNG' in win.page_title.text().upper()
+    win.switch_tab(7)
+    assert win.current_tab == 7
+    assert 'ANDROID' in win.page_title.text().upper()
     win.switch_tab(0)
 
     # Language switch RU <-> EN (ensure no unintended & mnemonic markers)
@@ -1003,3 +1006,128 @@ def test_refresh_profiles_keeps_manual_selection_and_auth_box(qt_app, tmp_path, 
     win._force_exit = True
     win.close()
     qt_app.processEvents()
+
+
+def test_android_tv_adb_page(qt_app, tmp_path, monkeypatch):
+    """ANDROID TV / ADB tab: discovery, connection, APK install and app actions."""
+    import time
+
+    monkeypatch.setenv('APPDATA', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path))
+
+    api = Api()
+    win = NeonWindow(api=api)
+    win.show()
+    qt_app.processEvents()
+
+    def pump_until_idle():
+        deadline = time.time() + 3.0
+        while win.and_busy and time.time() < deadline:
+            win._pump()
+            qt_app.processEvents()
+        qt_app.processEvents()
+
+    connected = {'ok': True, 'connected': True, 'model': 'MiTV-AYFR0', 'manufacturer': 'Xiaomi',
+                 'android': '9', 'sdk': '28', 'abi': 'armeabi-v7a', 'host': '192.168.1.61:5555'}
+
+    assert win.stack.count() == 8
+    win.switch_tab(7)
+    assert win.current_tab == 7
+    assert win.tab_buttons[7].text().strip() != ''
+    assert win.and_port.text() == '5555'
+    assert win.and_ip.text().strip() != ''
+    assert win.and_term is not None
+    assert win.and_status.lbl.text().strip() != ''
+
+    # Discovery fills the combo box and selects the first TV.
+    with mock.patch.object(api, 'adb_scan', return_value={'ok': True,
+                                                         'hosts': ['192.168.1.61', '192.168.1.62']}):
+        win.adb_scan()
+        pump_until_idle()
+    assert win.and_found.count() == 2
+    assert win.and_found.isVisible() is True
+    assert win.lbl_and_found.isVisible() is True
+    assert win.and_ip.text() == '192.168.1.61'
+
+    # Connecting shows the model, stores the address and loads the app list.
+    with mock.patch.object(api, 'adb_connect', return_value=dict(connected)), \
+         mock.patch.object(api, 'adb_list_packages',
+                           return_value={'ok': True, 'packages': ['com.example.one', 'com.example.two']}):
+        win.adb_connect()
+        pump_until_idle()
+        pump_until_idle()
+    assert win.and_connected is True
+    assert 'MiTV-AYFR0' in win.and_status.lbl.text()
+    assert 'Android 9' in win.and_info.text()
+    assert win.and_apps.count() == 2
+    assert api.load_settings().get('adb_ip') == '192.168.1.61'
+
+    # Upload progress is rendered from the shared Api progress snapshot.
+    with mock.patch.object(api, 'adb_progress', return_value={
+            'phase': 'install', 'sent': 5242880, 'total': 10485760, 'percent': 50}):
+        win._pump()
+    assert win.and_progress.value() == 50
+    assert '5.0 / 10.0' in win.and_progress_lbl.text()
+
+    apk = tmp_path / 'app.apk'
+    apk.write_bytes(b'PK\x03\x04' + b'x' * 64)
+
+    # A missing file is refused before anything is uploaded.
+    win.and_apk.setText(str(tmp_path / 'missing.apk'))
+    with mock.patch.object(api, 'adb_status', return_value=dict(connected)), \
+         mock.patch.object(api, 'adb_install_apk') as not_called:
+        win.adb_install(False)
+        assert not not_called.called
+
+    # A real APK goes through the Api (with the launch flag) and refreshes the list.
+    win.and_apk.setText(str(apk))
+    with mock.patch.object(api, 'adb_status', return_value=dict(connected)), \
+         mock.patch.object(api, 'adb_install_apk',
+                           return_value={'ok': True, 'package': 'com.example.three'}) as installer, \
+         mock.patch.object(api, 'adb_list_packages',
+                           return_value={'ok': True, 'packages': ['com.example.three']}):
+        win.adb_install(True)
+        pump_until_idle()
+        pump_until_idle()
+        installer.assert_called_once_with(str(apk), True)
+    assert win.and_progress.value() == 100
+    assert 'com.example.three' in [win.and_apps.itemText(i) for i in range(win.and_apps.count())]
+
+    # Launch and shell go through the Api.
+    win.and_apps.setCurrentIndex(0)
+    with mock.patch.object(api, 'adb_status', return_value=dict(connected)), \
+         mock.patch.object(api, 'adb_launch', return_value={'ok': True}) as launcher:
+        win.adb_launch_app()
+        pump_until_idle()
+        launcher.assert_called_once_with('com.example.three')
+
+    win.and_shell.setText('pm list packages -3')
+    with mock.patch.object(api, 'adb_status', return_value=dict(connected)), \
+         mock.patch.object(api, 'adb_shell',
+                           return_value={'ok': True, 'output': 'package:a\npackage:b'}) as shell:
+        win.adb_shell_run()
+        pump_until_idle()
+        shell.assert_called_once_with('pm list packages -3')
+    assert 'package:b' in win.and_term.edit.toPlainText()
+
+    # Uninstall asks for confirmation first.
+    with mock.patch.object(api, 'adb_status', return_value=dict(connected)), \
+         mock.patch.object(ConfirmDialog, 'exec_', return_value=ConfirmDialog.Rejected), \
+         mock.patch.object(api, 'adb_uninstall') as uninstaller:
+        win.adb_uninstall_app()
+        assert not uninstaller.called
+    with mock.patch.object(api, 'adb_status', return_value=dict(connected)), \
+         mock.patch.object(ConfirmDialog, 'exec_', return_value=ConfirmDialog.Accepted), \
+         mock.patch.object(api, 'adb_uninstall', return_value={'ok': True}) as uninstaller, \
+         mock.patch.object(api, 'adb_list_packages', return_value={'ok': True, 'packages': []}):
+        win.adb_uninstall_app()
+        pump_until_idle()
+        uninstaller.assert_called_once_with('com.example.three')
+
+    # Disconnect drops the session.
+    with mock.patch.object(api, 'adb_disconnect', return_value={'ok': True}), \
+         mock.patch.object(api, 'adb_status', return_value={'connected': False}):
+        win.adb_disconnect()
+        pump_until_idle()
+    assert win.and_connected is False
+    win.close()
