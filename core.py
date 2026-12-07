@@ -1216,6 +1216,9 @@ class Api:
             return ''
         drift = tv_epoch - int(time.time())
         if abs(drift) <= lg_time_sync.DRIFT_OK_SECONDS:
+            if self._lg_ensure_clock_service() == 'installed':
+                output.append('[+] На ТВ установлен сервис NEON: часы после включения и постеры Belet '
+                              'через локальный прокси.')
             return ''
         try:
             result = self.sync_lg_time(keep_synced=True, quiet=True)
@@ -1228,6 +1231,27 @@ class Api:
             return '[+] Часы ТВ поправлены по ПК (%s).' % lg_time_sync.describe_drift(tv_epoch, int(time.time()))
         return '[!] Часы ТВ не удалось поправить: %s' % (result.get('error') or 'luna отказал')
 
+    def _lg_ensure_clock_service(self):
+        """Keep the on-TV helper current: clock at boot + poster proxy.
+
+        Returns ``'current'``, ``'installed'`` or ``''``. One cheap probe when the
+        helper is already up to date, so a healthy TV connects as fast as before.
+        """
+        if not self.client:
+            return ''
+        try:
+            state = self.lg_clock_service_state()
+        except Exception:
+            return ''
+        if state.get('installed') and not state.get('outdated'):
+            self._lg_clock_service_installed = True
+            return 'current'
+        try:
+            result = self.install_lg_clock_service()
+        except Exception:
+            return ''
+        return 'installed' if result.get('ok') else ''
+
     def _lg_clock_service_dir(self):
         return '/media/developer/apps/usr/palm/services/' + lg_time_sync.CLOCK_SERVICE_ID
 
@@ -1238,10 +1262,13 @@ class Api:
         lines = []
         service_dir = shlex.quote(self._lg_clock_service_dir())
         try:
+            app_dir = shlex.quote('/media/developer/apps/usr/palm/applications/' + lg_time_sync.CLOCK_APP_ID)
             self._exec(
                 'if [ -d %s ]; then echo NEON_CLOCK_INSTALLED; else echo NEON_CLOCK_MISSING; fi; '
+                'cat %s/appinfo.json 2>/dev/null; '
                 'tail -n 15 %s 2>/dev/null; tail -n 15 %s 2>/dev/null' % (
                     service_dir,
+                    app_dir,
                     shlex.quote(lg_time_sync.CLOCK_LOG_MEDIA),
                     shlex.quote(lg_time_sync.CLOCK_LOG_TMP),
                 ),
@@ -1252,9 +1279,15 @@ class Api:
         installed = 'NEON_CLOCK_INSTALLED' in text
         self._lg_clock_service_installed = installed
         log_lines = [line for line in lines if 'NEON_CLOCK_' not in line and line.strip()]
+        version = ''
+        match = re.search(r'"version"\s*:\s*"([^"]+)"', text)
+        if match:
+            version = match.group(1)
         return {
             'ok': True,
             'installed': installed,
+            'version': version,
+            'outdated': bool(installed) and version != lg_time_sync.CLOCK_APP_VERSION,
             'log': '\n'.join(log_lines[-10:]),
             'output': text,
         }
@@ -1279,15 +1312,16 @@ class Api:
         except Exception:
             pass  # the service also tries the baked-in host and the default gateway
 
-        if not force and not self._lg_clock_service_installed:
-            # Already on the TV? Then only the conf above needs refreshing — a reinstall
-            # on every reconnect would cost a package upload for nothing.
+        if not force:
+            # Same version already on the TV? Then only the conf above needs refreshing —
+            # a reinstall on every reconnect would cost a package upload for nothing.
             state = self.lg_clock_service_state()
-            if state.get('installed'):
+            if state.get('installed') and not state.get('outdated'):
                 return {
                     'ok': True,
                     'already': True,
-                    'output': '[+] Автозапуск часов уже установлен на ТВ; адрес источника времени обновлён.',
+                    'output': '[+] Сервис NEON уже установлен на ТВ (версия %s); адрес источника времени обновлён.'
+                              % (state.get('version') or lg_time_sync.CLOCK_APP_VERSION),
                 }
 
         result = self._install_webos_package(

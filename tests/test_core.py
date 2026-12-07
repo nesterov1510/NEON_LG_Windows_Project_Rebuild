@@ -121,13 +121,26 @@ def test_connect_and_actions_handle_exit_codes_and_backup(tmp_api):
         out.channel.recv_exit_status.return_value = exit_code
         return mock.MagicMock(), out, err
 
-    fake_client.exec_command.side_effect = [
-        make_exec('', '', 0),  # chmod 755
-        make_exec('%d' % int(time.time()), '', 0),  # date -u +%s: clock probe on connect
+    # The connect hook probes the clock and may refresh the on-TV helper, so the fake
+    # shell answers by command content instead of by call order.
+    action_replies = [
         make_exec('Current area option: 19461\n  continentIdx: 5', '', 0),  # read
         make_exec('[-] Failed', '', 1),  # failed write
         make_exec('Rebooting TV...', '', 0),  # reboot
     ]
+
+    def exec_dispatch(command, timeout=None):
+        if 'date -u +%s' in command:
+            return make_exec('%d' % int(time.time()), '', 0)
+        if 'appinfo.json' in command:
+            return make_exec('NEON_CLOCK_MISSING', '', 0)
+        if 'appInstallService' in command:
+            return make_exec('{"state":"installed"}', '', 0)
+        if 'chmod' in command:
+            return make_exec('', '', 0)
+        return action_replies.pop(0)
+
+    fake_client.exec_command.side_effect = exec_dispatch
 
     with mock.patch('urllib.request.urlopen', return_value=fake_resp), \
          mock.patch('paramiko.RSAKey.from_private_key', return_value='PKEY'), \
@@ -136,7 +149,10 @@ def test_connect_and_actions_handle_exit_codes_and_backup(tmp_api):
 
     assert res['ok'] is True
     assert res['remote_script'] == '/media/developer/temp/change_region.sh'
-    fake_sftp.put.assert_called_once()
+    uploaded = [call.args[1] for call in fake_sftp.put.call_args_list]
+    assert '/media/developer/temp/change_region.sh' in uploaded
+    # Everything else the connect hook may add (the on-TV helper) also stays in temp.
+    assert all(path.startswith('/media/developer/temp/') for path in uploaded)
 
     read_res = tmp_api.action('read')
     assert read_res['ok'] is True

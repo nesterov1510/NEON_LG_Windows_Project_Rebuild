@@ -485,12 +485,15 @@ class TimeSourceServer:
 
 CLOCK_APP_ID = 'com.neon.clockfix'
 CLOCK_SERVICE_ID = CLOCK_APP_ID + '.boot'
-CLOCK_APP_VERSION = '1.1.0'
+CLOCK_APP_VERSION = '1.2.0'
 CLOCK_CONF_PATH = '/media/developer/temp/neon_clock.conf'
 CLOCK_LOG_TMP = '/tmp/neon_boot.log'
 CLOCK_LOG_MEDIA = '/media/developer/temp/neon_boot.log'
 CLOCK_IPK_NAME = 'neon-clockfix.ipk'
 CLOCK_RESYNC_SECONDS = 1800
+# Loopback HTTP proxy for the Belet client: posters need a Referer-free, TLS-relaxed
+# fetch that <img> on old webOS cannot do by itself.
+CLOCK_PROXY_PORT = 8899
 
 # 16x16 dark square: enough for appInstallService, which only checks the file exists.
 CLOCK_ICON_PNG = bytes.fromhex(
@@ -537,6 +540,7 @@ def build_clock_service_js(pc_host: str = '', port: int = 80) -> str:
  */
 var fs = require('fs');
 var http = require('http');
+var https = require('https');
 
 var CONF = process.env.NEON_CLOCK_CONF || "%CONF%";
 var BAKED = "%BAKED%";
@@ -633,6 +637,277 @@ function setClock(utc, cb) {
   });
 }
 
+/* ── media proxy ──────────────────────────────────────────────────────────
+ * Posters are plain <img> requests: Chromium on old webOS rejects some image-host
+ * certificates, and <img> cannot drop the Referer a hotlink rule may dislike. This
+ * loopback server fetches https itself (certificate check relaxed, no Referer) so
+ * the client can load every picture through
+ *   http://127.0.0.1:PORT/__proxy/<host>/<path>
+ * It listens on 127.0.0.1 only, so nothing outside the TV can use it.
+ */
+var PROXY_PORT = parseInt(process.env.NEON_CLOCK_PROXY_PORT || "%PROXYPORT%", 10) || %PROXYPORT%;
+var PROXY_ALLOW = /(?:^|\.)(?:belet\.me|belet\.tm|beletapis\.com)$/i;
+var PROXY_HEADERS = [
+  "content-type", "content-length", "content-range", "accept-ranges",
+  "etag", "last-modified", "cache-control", "expires"
+];
+var proxyLogs = 0;
+
+function proxyLog(msg) {
+  if (proxyLogs >= 40) return;
+  proxyLogs += 1;
+  log("proxy: " + msg);
+}
+
+function proxyBase() { return "http://127.0.0.1:" + PROXY_PORT; }
+
+function proxyHeaders(extra) {
+  var out = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "*",
+    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS"
+  };
+  if (extra) {
+    for (var key in extra) {
+      if (Object.prototype.hasOwnProperty.call(extra, key)) out[key] = extra[key];
+    }
+  }
+  return out;
+}
+
+function proxyFail(res, status, msg) {
+  var body = "proxy " + status + ": " + msg;
+  if (res.headersSent) { try { res.end(); } catch (e) { } return; }
+  try {
+    res.writeHead(status, proxyHeaders({
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Length": Buffer.byteLength(body)
+    }));
+    res.end(body);
+  } catch (e) { }
+}
+
+/* Production always talks https/443 to the host named in the URL. Tests and field
+ * diagnostics can point every request at another origin with NEON_CLOCK_PROXY_UPSTREAM. */
+function proxyUpstream(host) {
+  var override = process.env.NEON_CLOCK_PROXY_UPSTREAM;
+  var parsed, secure;
+  if (override) {
+    parsed = require("url").parse(override);
+    secure = (parsed.protocol || "http:") === "https:";
+    return {
+      module: secure ? https : http,
+      host: parsed.hostname,
+      port: parsed.port || (secure ? 443 : 80)
+    };
+  }
+  return { module: https, host: host, port: 443 };
+}
+
+/* A catalogue asks for twenty posters at once. Old TVs and the image host both
+ * dislike that burst: some requests are dropped and the client paints its logo
+ * fallback. So the proxy fetches with a small concurrency limit and keeps recent
+ * pictures in memory, which also makes re-renders instant. */
+var PROXY_PARALLEL = 4;
+var PROXY_CACHE_LIMIT = 32 * 1024 * 1024;
+var PROXY_CACHE_TTL = 600000;
+var proxyQueue = [];
+var proxyRunning = 0;
+var proxyCache = {};
+var proxyCacheOrder = [];
+var proxyCacheBytes = 0;
+
+function proxyPump() {
+  while (proxyRunning < PROXY_PARALLEL && proxyQueue.length) {
+    proxyRunning += 1;
+    proxyQueue.shift()(function () {
+      proxyRunning -= 1;
+      proxyPump();
+    });
+  }
+}
+
+function proxyEnqueue(task) {
+  proxyQueue.push(task);
+  proxyPump();
+}
+
+function proxyCacheDrop(key) {
+  var entry = proxyCache[key];
+  var index;
+  if (!entry) return;
+  proxyCacheBytes -= entry.body.length;
+  delete proxyCache[key];
+  index = proxyCacheOrder.indexOf(key);
+  if (index !== -1) proxyCacheOrder.splice(index, 1);
+}
+
+function proxyCacheGet(key) {
+  var entry = proxyCache[key];
+  if (!entry) return null;
+  if (Date.now() - entry.at > PROXY_CACHE_TTL) { proxyCacheDrop(key); return null; }
+  return entry;
+}
+
+function proxyCachePut(key, entry) {
+  var victim;
+  if (!entry || !entry.body || entry.body.length > 2 * 1024 * 1024) return;
+  if (proxyCache[key]) proxyCacheDrop(key);
+  proxyCache[key] = entry;
+  proxyCacheOrder.push(key);
+  proxyCacheBytes += entry.body.length;
+  while (proxyCacheBytes > PROXY_CACHE_LIMIT && proxyCacheOrder.length) {
+    victim = proxyCacheOrder[0];
+    proxyCacheDrop(victim);
+  }
+}
+
+function proxyServe(req, res, status, headers, body) {
+  var out = proxyHeaders(headers || {});
+  out["Content-Length"] = body.length;
+  try { res.writeHead(status, out); } catch (e) { return; }
+  if (req.method === "HEAD") res.end();
+  else res.end(body);
+}
+
+/* Serves from memory first, otherwise queues the upstream fetch. */
+function proxyServeImage(req, res, host, tail) {
+  var entry = proxyCacheGet(host + tail);
+  if (entry) {
+    proxyServe(req, res, entry.status, entry.headers, entry.body);
+    return;
+  }
+  proxyEnqueue(function (release) {
+    var released = false;
+    function releaseOnce() {
+      if (released) return;
+      released = true;
+      release();
+    }
+    proxyFetch(req, res, host, tail, 0, releaseOnce);
+  });
+}
+
+function proxyFetch(req, res, host, tail, depth, release) {
+  var target = proxyUpstream(host);
+  var headers = {
+    "User-Agent": "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) " +
+      "Chrome/68.0.3440.106 Safari/537.36",
+    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    "Accept-Encoding": "identity"
+  };
+  var options;
+  var upstream;
+  var done = false;
+  function finishOnce() {
+    if (done) return;
+    done = true;
+    if (typeof release === "function") release();
+  }
+  res.on("finish", finishOnce);
+  res.on("close", finishOnce);
+  if (req.headers && req.headers.range) headers.Range = String(req.headers.range);
+  options = {
+    host: target.host,
+    port: target.port,
+    path: tail,
+    method: req.method === "HEAD" ? "HEAD" : "GET",
+    headers: headers,
+    rejectUnauthorized: false
+  };
+  upstream = target.module.request(options, function (up) {
+    var status = up.statusCode || 502;
+    var location = up.headers && up.headers.location;
+    var out = {};
+    var chunks = [];
+    var cacheable = status === 200 && !(req.headers && req.headers.range);
+    var i, name, moved;
+    if (status >= 300 && status < 400 && location && depth < 3) {
+      up.resume();
+      moved = /^(?:https?:)?\/\/([a-z0-9.-]+)(\/[^\s]*)?$/i.exec(String(location));
+      if (moved && PROXY_ALLOW.test(moved[1].toLowerCase())) {
+        proxyFetch(req, res, moved[1].toLowerCase(), moved[2] || "/", depth + 1, release);
+        return;
+      }
+      if (String(location).charAt(0) === "/") {
+        proxyFetch(req, res, host, String(location), depth + 1, release);
+        return;
+      }
+      proxyFail(res, 502, "redirect to " + location);
+      return;
+    }
+    for (i = 0; i < PROXY_HEADERS.length; i += 1) {
+      name = PROXY_HEADERS[i];
+      if (up.headers && up.headers[name] !== undefined) out[name] = up.headers[name];
+    }
+    if (!out["content-type"]) out["content-type"] = "application/octet-stream";
+    if (!cacheable) {
+      try { res.writeHead(status, proxyHeaders(out)); } catch (e) { proxyFail(res, 502, "bad response"); return; }
+      up.pipe(res);
+      up.on("error", function () { try { res.destroy(); } catch (e) { } });
+      return;
+    }
+    up.on("data", function (chunk) {
+      chunks.push(chunk);
+      if (proxyCacheBytes + chunk.length > PROXY_CACHE_LIMIT) {
+        cacheable = false;  /* too big for the cache: still stream it out */
+      }
+    });
+    up.on("end", function () {
+      var body = Buffer.concat(chunks);
+      if (cacheable) {
+        proxyCachePut(host + tail, { status: status, headers: out, body: body, at: Date.now() });
+      }
+      proxyServe(req, res, status, out, body);
+    });
+    up.on("error", function () { try { res.destroy(); } catch (e) { } });
+  });
+  upstream.setTimeout(20000, function () { upstream.destroy(new Error("timeout")); });
+  upstream.on("error", function (e) {
+    proxyLog("fetch " + host + tail + " failed: " + (e && e.message));
+    proxyFail(res, 502, "upstream error");
+  });
+  upstream.end();
+}
+
+function startProxy() {
+  var server = http.createServer(function (req, res) {
+    var path = String(req.url || "/");
+    var match, host, tail, body;
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, proxyHeaders(null));
+      res.end();
+      return;
+    }
+    if (path.indexOf("/__ping") === 0) {
+      body = JSON.stringify({
+        ok: true,
+        service: "%APPID%",
+        proxy: proxyBase(),
+        version: "%VERSION%"
+      });
+      res.writeHead(200, proxyHeaders({
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": Buffer.byteLength(body),
+        "Cache-Control": "no-store"
+      }));
+      res.end(body);
+      return;
+    }
+    match = /^\/__proxy\/([a-z0-9.-]+)(\/[^#]*)?$/i.exec(path);
+    if (!match) { proxyFail(res, 404, "use /__proxy/<host>/<path>"); return; }
+    host = match[1].toLowerCase();
+    if (!PROXY_ALLOW.test(host)) { proxyFail(res, 403, "host not allowed: " + host); return; }
+    tail = match[2] || "/";
+    if (tail.charAt(0) !== "/") tail = "/" + tail;
+    proxyServeImage(req, res, host, tail);
+  });
+  server.on("error", function (e) { proxyLog("listen failed: " + (e && e.message)); });
+  server.listen(PROXY_PORT, "127.0.0.1", function () {
+    proxyLog("media proxy on " + proxyBase());
+  });
+}
+
 function sync(done) {
   var list = hosts(), index = 0;
   log("lan hosts: " + (list.join(", ") || "none"));
@@ -650,6 +925,8 @@ function sync(done) {
   })();
 }
 
+startProxy();
+
 sync(function () {
   setTimeout(function () { log("done"); }, 1500);
   setInterval(function () { sync(function () { }); }, RESYNC_MS);
@@ -659,6 +936,9 @@ sync(function () {
     .replace('%LOGTMP%', CLOCK_LOG_TMP) \
     .replace('%LOGMEDIA%', CLOCK_LOG_MEDIA) \
     .replace('%RESYNC%', str(CLOCK_RESYNC_SECONDS)) \
+    .replace('%PROXYPORT%', str(int(CLOCK_PROXY_PORT))) \
+    .replace('%VERSION%', CLOCK_APP_VERSION) \
+    .replace('%APPID%', CLOCK_APP_ID) \
     .replace('%PORT%', str(int(port)))
 
 

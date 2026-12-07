@@ -38,7 +38,7 @@ SHIM_TAG = '<script src="webos-shim.js"></script>\n'
 # webOS only accepts x.y.z for appinfo.json and needs a higher value to upgrade
 # an already installed package, so the IPK carries its own revision while the
 # Samsung widget keeps the version from the Tizen manifest.
-WEBOS_REVISION = 6
+WEBOS_REVISION = 7
 
 
 def manifest_version():
