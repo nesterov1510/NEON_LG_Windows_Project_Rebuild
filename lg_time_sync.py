@@ -471,3 +471,273 @@ class TimeSourceServer:
                 pass
         if thread is not None:
             thread.join(timeout=2)
+
+
+# --------------------------------------------------------------------------------------
+# Boot service: a tiny webOS package whose service starts at boot and repairs the clock.
+#
+# This is the only path that survives a power cycle without root. webOS runs the service
+# from services.json ("launchOnBoot": true) even for Developer Mode packages, and the
+# service talks to clock/setTime over palmbus — the same privileged role the region
+# script uses. The time itself comes from a LAN HTTP host: the router answers with a
+# Date header even when the TV's own DNS and LG time servers are unreachable.
+# --------------------------------------------------------------------------------------
+
+CLOCK_APP_ID = 'com.neon.clockfix'
+CLOCK_SERVICE_ID = CLOCK_APP_ID + '.boot'
+CLOCK_APP_VERSION = '1.1.0'
+CLOCK_CONF_PATH = '/media/developer/temp/neon_clock.conf'
+CLOCK_LOG_TMP = '/tmp/neon_boot.log'
+CLOCK_LOG_MEDIA = '/media/developer/temp/neon_boot.log'
+CLOCK_IPK_NAME = 'neon-clockfix.ipk'
+CLOCK_RESYNC_SECONDS = 1800
+
+# 16x16 dark square: enough for appInstallService, which only checks the file exists.
+CLOCK_ICON_PNG = bytes.fromhex(
+    '89504e470d0a1a0a0000000d4948445200000010000000100806000000'
+    '1ff3ff610000002049444154389f6378c0f0ff3f0326c62260d8c0f0'
+    '9f8189818e80111f0100c9e20f1d1d2b1a2b0000000049454e44ae4260'
+    '82'
+)
+
+CLOCK_INDEX_HTML = """<!doctype html>
+<meta charset="utf-8">
+<title>NEON clock</title>
+<body style="font:16px sans-serif;background:#111;color:#eee">
+<h1>NEON clock</h1>
+<p>Keeping the TV clock right without root: the service reads the time from the
+local network when the TV boots.</p>
+</body>
+"""
+
+
+def build_clock_conf(pc_host: str = '') -> str:
+    """Hosts the TV may ask for the time, one per line (first working one wins)."""
+    hosts = []
+    host = str(pc_host or '').strip()
+    if host and valid_host(host):
+        hosts.append(host)
+    return ''.join(h + '\n' for h in hosts)
+
+
+def build_clock_service_js(pc_host: str = '', port: int = 80) -> str:
+    """Boot service: LAN Date header → clock/setTime, plus a light periodic re-check."""
+    baked = str(pc_host or '').strip()
+    if baked and not valid_host(baked):
+        raise ValueError('invalid PC host for the boot service: %r' % (pc_host,))
+    return """'use strict';
+/*
+ * NEON clock: keep the webOS clock right after a power cut, without root.
+ *
+ * Started by luna at boot (services.json launchOnBoot). Takes the time from the Date
+ * header of a LAN HTTP host — the router keeps answering even when the TV's DNS and
+ * LG time servers do not — and hands it to clock/setTime through palmbus.
+ * Hosts, in order: %CONF% (written by NEON), the PC baked in at install time, and the
+ * default gateway read from /proc/net/route.
+ */
+var fs = require('fs');
+var http = require('http');
+
+var CONF = process.env.NEON_CLOCK_CONF || "%CONF%";
+var BAKED = "%BAKED%";
+var LOGS = [process.env.NEON_CLOCK_LOG || "%LOGTMP%", "%LOGMEDIA%"];
+var SETTIME = "luna://com.webos.service.systemservice/clock/setTime";
+var RESYNC_MS = %RESYNC% * 1000;
+var PORT = %PORT%;
+var DRIFT_OK = 5;
+
+function log(msg) {
+  var line = new Date().toISOString() + " " + msg + "\\n";
+  for (var i = 0; i < LOGS.length; i++) {
+    try { fs.appendFileSync(LOGS[i], line); } catch (e) { /* not mounted yet */ }
+  }
+}
+
+log("service started, system clock=" + Math.floor(Date.now() / 1000));
+
+function gateway() {
+  try {
+    var lines = fs.readFileSync("/proc/net/route", "utf8").split("\\n");
+    for (var i = 1; i < lines.length; i++) {
+      var f = lines[i].split(/\\s+/);
+      if (f.length > 3 && f[1] === "00000000" && f[2] !== "00000000") {
+        var g = parseInt(f[2], 16);
+        return [(g & 0xff), (g >> 8) & 0xff, (g >> 16) & 0xff, (g >> 24) & 0xff].join(".");
+      }
+    }
+  } catch (e) { /* no route table */ }
+  return "";
+}
+
+function hosts() {
+  var list = [];
+  try {
+    fs.readFileSync(CONF, "utf8").split("\\n").forEach(function (h) {
+      h = h.trim();
+      if (h) list.push(h);
+    });
+  } catch (e) { /* NEON has not written it yet */ }
+  if (BAKED) list.push(BAKED);
+  var gw = gateway();
+  if (gw) list.push(gw);
+  var seen = {}, out = [];
+  list.forEach(function (h) { if (!seen[h]) { seen[h] = 1; out.push(h); } });
+  return out;
+}
+
+// Some httpds (and proxies) send more than one Date header; node joins them into
+// "a, b", which Date.parse rejects. rawHeaders keeps them apart: the first one wins.
+function headerDate(res) {
+  var raw = res.rawHeaders || [];
+  for (var i = 0; i < raw.length; i += 2) {
+    if (String(raw[i]).toLowerCase() === "date") return String(raw[i + 1]);
+  }
+  return (res.headers && res.headers.date) || "";
+}
+
+function fetchDate(host, cb) {
+  var finished = false;
+  function done(utc, info) { if (!finished) { finished = true; cb(utc, info); } }
+  var req = http.get({ host: host, port: PORT, path: "/", timeout: 6000 }, function (res) {
+    var header = headerDate(res);
+    res.resume();
+    var parsed = header ? Date.parse(header) : NaN;
+    done(isFinite(parsed) ? Math.round(parsed / 1000) : null, header ? header : "no Date header");
+  });
+  req.on("error", function (e) { done(null, "error: " + e.message); });
+  req.on("timeout", function () { req.destroy(); done(null, "timeout"); });
+}
+
+function setClock(utc, cb) {
+  var pb;
+  try { pb = require("palmbus"); } catch (e1) {
+    try { pb = require("/usr/lib/node_modules/palmbus"); } catch (e2) { log("palmbus unavailable"); return cb(); }
+  }
+  var handle = null;
+  try { handle = new pb.Handle(""); } catch (e1) {
+    try { handle = new pb.Handle("", true); } catch (e2) { handle = null; }
+  }
+  if (!handle) { log("palmbus handle failed"); return cb(); }
+  var pending = 2;
+  ["sdp", "manual"].forEach(function (source) {
+    try {
+      handle.call(SETTIME, JSON.stringify({ utc: utc, source: source }))
+        .on("response", function (msg) {
+          log("setTime[" + source + "] -> " + msg.payload());
+          if (--pending === 0) cb();
+        });
+    } catch (e) {
+      log("setTime[" + source + "] threw " + (e && e.message ? e.message : e));
+      if (--pending === 0) cb();
+    }
+  });
+}
+
+function sync(done) {
+  var list = hosts(), index = 0;
+  log("lan hosts: " + (list.join(", ") || "none"));
+  (function next() {
+    if (index >= list.length) { log("no LAN time source answered"); return done(); }
+    var host = list[index++];
+    fetchDate(host, function (utc, info) {
+      log(host + " -> " + info);
+      if (!utc) return next();
+      var drift = Math.abs(Math.floor(Date.now() / 1000) - utc);
+      if (drift <= DRIFT_OK) { log("clock already right (" + drift + "s), skipping"); return done(); }
+      log("clock off by " + drift + "s, setting " + utc);
+      setClock(utc, done);
+    });
+  })();
+}
+
+sync(function () {
+  setTimeout(function () { log("done"); }, 1500);
+  setInterval(function () { sync(function () { }); }, RESYNC_MS);
+});
+""".replace('%CONF%', CLOCK_CONF_PATH) \
+    .replace('%BAKED%', baked) \
+    .replace('%LOGTMP%', CLOCK_LOG_TMP) \
+    .replace('%LOGMEDIA%', CLOCK_LOG_MEDIA) \
+    .replace('%RESYNC%', str(CLOCK_RESYNC_SECONDS)) \
+    .replace('%PORT%', str(int(port)))
+
+
+def _clock_tar_gz(members: list) -> bytes:
+    import gzip
+    import io as _io
+    import tarfile
+    raw = _io.BytesIO()
+    with tarfile.open(fileobj=raw, mode='w', format=tarfile.USTAR_FORMAT) as tar:
+        for name, payload in members:
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            info.mtime = 1700000000
+            info.mode = 0o755 if name.endswith('.js') else 0o644
+            info.uid = info.gid = 0
+            info.uname = info.gname = ''
+            tar.addfile(info, _io.BytesIO(payload))
+    out = _io.BytesIO()
+    with gzip.GzipFile(fileobj=out, mode='wb', mtime=1700000000) as gz:
+        gz.write(raw.getvalue())
+    return out.getvalue()
+
+
+def _clock_ar_member(name: str, payload: bytes) -> bytes:
+    header = '%-16s%-12d%-6d%-6d%-8s%-10d`\n' % (name, 1700000000, 0, 0, '100644', len(payload))
+    body = payload + (b'\n' if len(payload) % 2 else b'')
+    return header.encode('ascii') + body
+
+
+def build_clock_fix_ipk(pc_host: str = '', port: int = 80) -> bytes:
+    """IPK bytes for the LG clock boot service (app + service, launchOnBoot)."""
+    base = f'usr/palm/applications/{CLOCK_APP_ID}'
+    service_root = f'usr/palm/services/{CLOCK_SERVICE_ID}'
+    package_root = f'usr/palm/packages/{CLOCK_APP_ID}'
+    app_info = {
+        'id': CLOCK_APP_ID,
+        'version': CLOCK_APP_VERSION,
+        'vendor': 'NEON',
+        'type': 'web',
+        'main': 'index.html',
+        'title': 'NEON clock',
+        'icon': 'icon.png',
+        'largeIcon': 'icon.png',
+        'bgImage': 'icon.png',
+        'splashBackground': 'icon.png',
+    }
+    services = {
+        'id': CLOCK_SERVICE_ID,
+        'description': 'NEON TV clock from the local network',
+        'services': [{
+            'name': CLOCK_SERVICE_ID,
+            'description': 'Set the webOS clock from a LAN Date header at boot',
+            'launchOnBoot': True,
+        }],
+    }
+    package_json = {'name': CLOCK_SERVICE_ID, 'version': CLOCK_APP_VERSION, 'main': 'clockfix.js'}
+    package_info = {'id': CLOCK_APP_ID, 'app': CLOCK_APP_ID, 'version': CLOCK_APP_VERSION,
+                    'services': [CLOCK_SERVICE_ID]}
+    data = [
+        (f'{base}/appinfo.json', json.dumps(app_info, indent=2).encode('utf-8') + b'\n'),
+        (f'{base}/index.html', CLOCK_INDEX_HTML.encode('utf-8')),
+        (f'{base}/icon.png', CLOCK_ICON_PNG),
+        (f'{service_root}/package.json', json.dumps(package_json).encode('utf-8')),
+        (f'{service_root}/services.json', json.dumps(services, indent=2).encode('utf-8') + b'\n'),
+        (f'{service_root}/clockfix.js', build_clock_service_js(pc_host, port).encode('utf-8')),
+        (f'{package_root}/packageinfo.json', json.dumps(package_info).encode('utf-8') + b'\n'),
+    ]
+    control = (
+        f'Package: {CLOCK_APP_ID}\n'
+        f'Version: {CLOCK_APP_VERSION}\n'
+        'Architecture: all\n'
+        'Maintainer: NEON\n'
+        'Section: misc\n'
+        'Priority: optional\n'
+        'Description: NEON TV clock from the local network\n'
+    )
+    return b''.join([
+        b'!<arch>\n',
+        _clock_ar_member('debian-binary', b'2.0\n'),
+        _clock_ar_member('control.tar.gz', _clock_tar_gz([('./control', control.encode('utf-8'))])),
+        _clock_ar_member('data.tar.gz', _clock_tar_gz(data)),
+    ])

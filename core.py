@@ -158,6 +158,7 @@ class Api:
         self._samsung_auth_stop = threading.Event()
         self._samsung_time_server = SamsungTimeOverrideServer(log_cb=self._sam_log)
         self._lg_time_source_server = None
+        self._lg_clock_service_installed = False
         self._logger = self._setup_logger()
         self._hisense_logs = []
         self._hisense_log_lock = threading.Lock()
@@ -955,7 +956,7 @@ class Api:
     def _tv_temp_dir(self):
         return '/media/developer/temp' if '/media/developer/temp/' in str(self.remote_script) else '/tmp'
 
-    def _install_webos_package(self, ipk_builder, app_id, remote_name, label):
+    def _install_webos_package(self, ipk_builder, app_id, remote_name, label, update=False):
         """Upload an IPK to `_tv_temp_dir()` and install it through appInstallService."""
         if not self.client:
             return {'ok': False, 'disconnected': True, 'error': 'Not connected to a TV.', 'output': '[!] Not connected.'}
@@ -993,7 +994,11 @@ class Api:
                     pass
 
             lines.append(f'[+] Uploaded IPK ({len(ipk_bytes) // 1024} KB) to {remote_ipk}')
-            payload = json.dumps({'id': 'com.ares.defaultName', 'ipkUrl': remote_ipk, 'subscribe': True})
+            request = {'id': 'com.ares.defaultName', 'ipkUrl': remote_ipk, 'subscribe': True}
+            if update:
+                # Replace an older copy of the same app instead of failing on a name clash.
+                request['update'] = True
+            payload = json.dumps(request)
             install_cmd = (
                 'LUNA=$(command -v luna-send-pub || command -v luna-send); '
                 '[ -n "$LUNA" ] || { echo "[!] luna-send-pub not found on TV"; exit 1; }; '
@@ -1092,7 +1097,7 @@ class Api:
         """
         if ensure_time:
             try:
-                self.sync_lg_time(keep_synced=False, quiet=True)
+                self.sync_lg_time(persist=False, keep_synced=False, quiet=True)
             except Exception:
                 pass
         return self._launch_webos_app(belet_lg_client.APP_ID)
@@ -1223,7 +1228,89 @@ class Api:
             return '[+] Часы ТВ поправлены по ПК (%s).' % lg_time_sync.describe_drift(tv_epoch, int(time.time()))
         return '[!] Часы ТВ не удалось поправить: %s' % (result.get('error') or 'luna отказал')
 
-    def sync_lg_time(self, persist=None, keep_synced=True, quiet=False):
+    def _lg_clock_service_dir(self):
+        return '/media/developer/apps/usr/palm/services/' + lg_time_sync.CLOCK_SERVICE_ID
+
+    def lg_clock_service_state(self):
+        """Is the boot clock service installed, and what did it say last time?"""
+        if not self.client:
+            return {'ok': False, 'disconnected': True, 'installed': False, 'output': ''}
+        lines = []
+        service_dir = shlex.quote(self._lg_clock_service_dir())
+        try:
+            self._exec(
+                'if [ -d %s ]; then echo NEON_CLOCK_INSTALLED; else echo NEON_CLOCK_MISSING; fi; '
+                'tail -n 15 %s 2>/dev/null; tail -n 15 %s 2>/dev/null' % (
+                    service_dir,
+                    shlex.quote(lg_time_sync.CLOCK_LOG_MEDIA),
+                    shlex.quote(lg_time_sync.CLOCK_LOG_TMP),
+                ),
+                lines, timeout=15)
+        except Exception as exc:
+            return {'ok': False, 'error': str(exc), 'installed': False, 'output': str(exc)}
+        text = '\n'.join(lines)
+        installed = 'NEON_CLOCK_INSTALLED' in text
+        self._lg_clock_service_installed = installed
+        log_lines = [line for line in lines if 'NEON_CLOCK_' not in line and line.strip()]
+        return {
+            'ok': True,
+            'installed': installed,
+            'log': '\n'.join(log_lines[-10:]),
+            'output': text,
+        }
+
+    def install_lg_clock_service(self, pc_host=None, force=False):
+        """Install the tiny package whose service fixes the clock at every boot.
+
+        This is the only way the time survives a power cut on a Developer Mode set:
+        webOS itself starts the service (``launchOnBoot``), it reads the Date header of
+        a LAN host and writes the clock over palmbus. No root, no Homebrew, and no PC
+        application running while the TV is on.
+        """
+        if not self.client:
+            return {'ok': False, 'disconnected': True, 'error': 'Not connected to a TV.',
+                    'output': '[!] Not connected.'}
+        host = str(pc_host or self._lg_pc_lan_ip() or '').strip()
+        if host and not lg_time_sync.valid_host(host):
+            host = ''
+        try:
+            self._lg_put_text(lg_time_sync.CLOCK_CONF_PATH,
+                              lg_time_sync.build_clock_conf(host), 0o644)
+        except Exception:
+            pass  # the service also tries the baked-in host and the default gateway
+
+        if not force and not self._lg_clock_service_installed:
+            # Already on the TV? Then only the conf above needs refreshing — a reinstall
+            # on every reconnect would cost a package upload for nothing.
+            state = self.lg_clock_service_state()
+            if state.get('installed'):
+                return {
+                    'ok': True,
+                    'already': True,
+                    'output': '[+] Автозапуск часов уже установлен на ТВ; адрес источника времени обновлён.',
+                }
+
+        result = self._install_webos_package(
+            lambda: lg_time_sync.build_clock_fix_ipk(host),
+            lg_time_sync.CLOCK_APP_ID,
+            lg_time_sync.CLOCK_IPK_NAME,
+            'NEON clock boot service (LG)',
+            update=True,
+        )
+        if result.get('ok'):
+            result['output'] = (result.get('output') or '') + (
+                '\n[+] Автозапуск часов установлен: после включения ТВ время подтянется из локальной сети.')
+            self._lg_clock_service_installed = True
+        return result
+
+    def remove_lg_clock_service(self):
+        """Uninstall the boot clock service (the TV stops fixing its clock by itself)."""
+        result = self._remove_webos_app(lg_time_sync.CLOCK_APP_ID, 'NEON clock boot service (LG)')
+        if result.get('ok'):
+            self._lg_clock_service_installed = False
+        return result
+
+    def sync_lg_time(self, persist=True, keep_synced=True, quiet=False):
         """Set the webOS clock from this PC through Developer Mode (no root needed).
 
         ``date -s`` and the Homebrew boot hook both need root, so on a Developer Mode
@@ -1308,8 +1395,34 @@ class Api:
             elif keep_synced:
                 lines.append('[!] LAN-адрес ПК не определён — сторож времени пропущен.')
 
-            hook_note = ('автозапуск после выключения питания без root недоступен; время '
-                         'восстанавливается при каждом подключении NEON и перед запуском Belet')
+            boot_service = False
+            if persist and clock_ok:
+                if self._lg_clock_service_installed:
+                    boot_service = True
+                    lines.append('[i] Автозапуск часов уже установлен на ТВ.')
+                else:
+                    try:
+                        install = self.install_lg_clock_service(pc_host)
+                        boot_service = bool(install.get('ok'))
+                        if boot_service and install.get('already'):
+                            lines.append('[+] Автозапуск часов уже стоял на ТВ; адрес источника '
+                                         'времени обновлён.')
+                        elif boot_service:
+                            lines.append('[+] Автозапуск часов установлен: время исправится '
+                                         'само после включения ТВ (root не нужен).')
+                        else:
+                            lines.append('[i] Автозапуск часов не установлен: %s'
+                                         % (install.get('error') or 'установка отклонена ТВ'))
+                    except Exception as exc:
+                        lines.append('[i] Автозапуск часов не установлен: %s' % exc)
+            if boot_service:
+                hook_note = 'встроенный сервис часов поднимается при каждом включении ТВ'
+            elif clock_ok:
+                hook_note = ('автозапуск не установлен: время восстановится при следующем подключении NEON '
+                             'и перед запуском Belet; нажмите кнопку автозапуска, чтобы ТВ держал часы сам')
+            else:
+                hook_note = ('время не выставлено; автозапуск после выключения питания появится, '
+                             'когда часы удастся синхронизировать')
             lines.append('[i] ' + hook_note)
 
             result = {
@@ -1323,7 +1436,8 @@ class Api:
                 'method': method,
                 'watchdog': watchdog_running,
                 'time_source_port': source_port,
-                'persistent': False,
+                'boot_service': boot_service,
+                'persistent': boot_service,
                 'hook': hook_note,
                 'script': script_path,
                 'quiet': bool(quiet),

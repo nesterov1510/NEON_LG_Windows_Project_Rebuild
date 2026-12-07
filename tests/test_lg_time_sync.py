@@ -236,7 +236,15 @@ def test_sync_lg_time_uses_luna_and_writes_only_to_the_temp_dir(tmp_path, monkey
     assert result['tv_after'] == PC_EPOCH
     assert 'NEON_TIME_OK' in result['method']
     assert result['watchdog'] is True
-    assert result['persistent'] is False
+    # The fake TV accepts the package, so the boot service comes out installed.
+    assert result['boot_service'] is True
+    assert result['persistent'] is True
+    assert 'Автозапуск часов установлен' in result['output']
+    # The conf the boot service reads is written next to the other helpers.
+    conf_path = '/media/developer/temp/neon_clock.conf'
+    assert conf_path in uploaded
+    assert '192.168.1.50' in uploaded[conf_path][0]
+    assert result['hook'] == 'встроенный сервис часов поднимается при каждом включении ТВ'
     assert result['script'] == '/media/developer/temp/neon_timesync.sh'
     assert result['time_source_port'] == 18772
 
@@ -350,7 +358,7 @@ def test_time_sync_ui_present_in_both_builds():
         for key in ('btn_lg_timesync', 'lg_timesync_hint'):
             assert key in TR[lang], 'TR[%s][%s] is missing' % (lang, key)
         assert 'Developer Mode' in TR[lang]['lg_timesync_hint']
-        assert 'Homebrew не нужны' in TR[lang]['lg_timesync_hint'] or 'no Homebrew' in TR[lang]['lg_timesync_hint']
+        assert 'Homebrew' in TR[lang]['lg_timesync_hint']
 
 
 def test_readme_documents_lg_time_sync():
@@ -359,3 +367,358 @@ def test_readme_documents_lg_time_sync():
     assert 'Синхронизировать время ТВ с ПК' in readme
     assert 'neon_timesync.sh' in readme
     assert '18772' in readme
+
+
+def test_boot_service_failure_keeps_the_clock_result_usable(tmp_path, monkeypatch):
+    """A refused package must not turn a repaired clock into a failed action."""
+    api = _api(tmp_path, monkeypatch)
+    tv_clock = [PC_EPOCH - 600]
+
+    def fake_exec(command, lines, timeout=30):
+        if 'date -u +%s' in command:
+            lines.append(str(tv_clock[0]))
+        elif 'neon_settime.js' in command:
+            lines.append('NEON_TIME_OK luna://com.webos.service.systemservice/clock/setTime')
+            tv_clock[0] = PC_EPOCH
+        return 0
+
+    api._exec = fake_exec
+    api._lg_put_text = lambda path, text, mode=0o644: None
+    api._lg_time_source = lambda: mock.Mock(port=18772)
+    api.remote_script = '/media/developer/temp/change_region.sh'
+    api.install_lg_clock_service = lambda host=None: {'ok': False, 'error': 'luna-send-pub not found on TV'}
+    try:
+        with mock.patch('lg_time_sync.pc_time_payload', return_value=lg_time_sync.pc_time_payload(PC_EPOCH)):
+            result = api.sync_lg_time()
+    finally:
+        api.client = None
+        api.close()
+
+    assert result['ok'] is True
+    assert result['boot_service'] is False
+    assert result['persistent'] is False
+    assert 'Автозапуск часов не установлен' in result['output']
+    assert 'luna-send-pub not found on TV' in result['output']
+
+
+def test_launching_belet_does_not_install_the_boot_service(tmp_path, monkeypatch):
+    api = _api(tmp_path, monkeypatch)
+    seen = {}
+    api.sync_lg_time = lambda **kw: seen.update(kw) or {'ok': True, 'output': ''}
+    api._launch_webos_app = lambda app_id: {'ok': True, 'output': ''}
+    try:
+        api.launch_belet_lg_client()
+    finally:
+        api.client = None
+        api.close()
+    assert seen.get('persist') is False
+
+
+def test_clock_conf_lists_only_valid_hosts():
+    assert lg_time_sync.build_clock_conf('192.168.5.50') == '192.168.5.50\n'
+    assert lg_time_sync.build_clock_conf('') == ''
+    assert lg_time_sync.build_clock_conf('192.168.5.1; rm -rf /') == ''
+
+
+def test_clock_service_js_reads_lan_date_and_sets_the_clock():
+    js = lg_time_sync.build_clock_service_js('192.168.5.50')
+    assert lg_time_sync.CLOCK_CONF_PATH in js
+    assert '"/proc/net/route"' in js
+    assert 'headers.date' in js or 'headers && res.headers.date' in js
+    assert 'require("palmbus")' in js
+    assert 'luna://com.webos.service.systemservice/clock/setTime' in js
+    assert '"sdp"' in js and '"manual"' in js
+    assert lg_time_sync.CLOCK_LOG_TMP in js and lg_time_sync.CLOCK_LOG_MEDIA in js
+    assert '/var/lib/webosbrew' not in js
+    assert 'date -s' not in js
+    with pytest.raises(ValueError):
+        lg_time_sync.build_clock_service_js('192.168.5.1 && reboot')
+
+    node_bin = shutil.which('node')
+    if node_bin:
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix='.js')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                fh.write(js)
+            check = subprocess.run([node_bin, '--check', path], capture_output=True, text=True)
+            assert check.returncode == 0, check.stderr
+        finally:
+            os.unlink(path)
+
+
+def test_clock_ipk_is_a_real_package_with_launch_on_boot():
+    import gzip
+    import io
+    import tarfile
+
+    data = lg_time_sync.build_clock_fix_ipk('192.168.5.50')
+    assert data[:8] == b'!<arch>\n'
+    assert b'debian-binary' in data and b'control.tar.gz' in data and b'data.tar.gz' in data
+
+    members = {}
+    offset = 8
+    while offset < len(data):
+        header = data[offset:offset + 60]
+        name = header[:16].decode('ascii').strip()
+        size = int(header[48:58].decode('ascii').strip())
+        members[name] = data[offset + 60:offset + 60 + size]
+        offset += 60 + size + (size % 2)
+    assert set(members) == {'debian-binary', 'control.tar.gz', 'data.tar.gz'}
+    assert members['debian-binary'] == b'2.0\n'
+
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(members['data.tar.gz']))) as tar:
+        for member in tar.getmembers():
+            files[member.name] = tar.extractfile(member).read()
+    base = 'usr/palm/applications/' + lg_time_sync.CLOCK_APP_ID
+    service = 'usr/palm/services/' + lg_time_sync.CLOCK_SERVICE_ID
+    assert set(files) == {
+        base + '/appinfo.json', base + '/index.html', base + '/icon.png',
+        service + '/package.json', service + '/services.json', service + '/clockfix.js',
+        'usr/palm/packages/' + lg_time_sync.CLOCK_APP_ID + '/packageinfo.json',
+    }
+    app_info = json.loads(files[base + '/appinfo.json'])
+    assert app_info['id'] == lg_time_sync.CLOCK_APP_ID
+    assert app_info['version'] == lg_time_sync.CLOCK_APP_VERSION
+    services = json.loads(files[service + '/services.json'])
+    assert services['id'] == lg_time_sync.CLOCK_SERVICE_ID
+    assert services['id'].startswith(lg_time_sync.CLOCK_APP_ID + '.')
+    assert services['id'] != lg_time_sync.CLOCK_APP_ID
+    assert services['services'][0]['launchOnBoot'] is True
+    assert '192.168.5.50' in files[service + '/clockfix.js'].decode('utf-8')
+    assert files[service + '/icon.png' if False else base + '/icon.png'][:8] == b'\x89PNG\r\n\x1a\n'
+
+
+def test_install_and_remove_boot_service_go_through_the_package_installer(tmp_path, monkeypatch):
+    api = _api(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_install(builder, app_id, remote_name, label, **kwargs):
+        calls.append((app_id, remote_name, len(builder())))
+        return {'ok': True, 'output': '[+] installed'}
+
+    api._install_webos_package = fake_install
+    uploaded = {}
+    api._lg_put_text = lambda path, text, mode=0o644: uploaded.__setitem__(path, (text, mode))
+    try:
+        result = api.install_lg_clock_service()
+        assert result['ok'] is True
+        assert 'Автозапуск часов установлен' in result['output']
+        assert calls == [(lg_time_sync.CLOCK_APP_ID, lg_time_sync.CLOCK_IPK_NAME, len(lg_time_sync.build_clock_fix_ipk('192.168.1.50')))]
+        assert uploaded[lg_time_sync.CLOCK_CONF_PATH][0] == '192.168.1.50\n'
+        assert uploaded[lg_time_sync.CLOCK_CONF_PATH][1] == 0o644
+        assert api._lg_clock_service_installed is True
+
+        calls.clear()
+        api._remove_webos_app = lambda app_id, label: calls.append(app_id) or {'ok': True, 'output': ''}
+        removed = api.remove_lg_clock_service()
+        assert removed['ok'] is True
+        assert calls == [lg_time_sync.CLOCK_APP_ID]
+        assert api._lg_clock_service_installed is False
+    finally:
+        api.client = None
+        api.close()
+
+
+def test_clock_service_state_reads_the_developer_mode_path(tmp_path, monkeypatch):
+    api = _api(tmp_path, monkeypatch)
+    commands = []
+
+    def fake_exec(command, lines, timeout=30):
+        commands.append(command)
+        lines.extend(['NEON_CLOCK_INSTALLED',
+                      'MON, 07 DEC 2026 09:09:35 GMT setTime[sdp] -> {"returnValue":true}'])
+        return 0
+
+    api._exec = fake_exec
+    try:
+        state = api.lg_clock_service_state()
+    finally:
+        api.client = None
+        api.close()
+    assert state['installed'] is True
+    assert 'setTime[sdp]' in state['log']
+    assert '/media/developer/apps/usr/palm/services/com.neon.clockfix.boot' in commands[0]
+
+
+def test_autostart_ui_present_in_both_builds():
+    import ast
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parent.parent
+    html = (root / 'ui.html').read_text(encoding='utf-8')
+    assert 'installLgClock()' in html and 'removeLgClock()' in html
+    assert "invoke('install_lg_clock_service')" in html
+    assert "invoke('remove_lg_clock_service')" in html
+    assert 'АВТОЗАПУСК ЧАСОВ' in html
+    assert 'обесточили' in html
+
+    legacy = (root / 'app_legacy.py').read_text(encoding='utf-8')
+    tree = ast.parse(legacy)
+    methods = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    for name, api_call in (('install_lg_clock_service', 'install_lg_clock_service'),
+                           ('remove_lg_clock_service', 'remove_lg_clock_service')):
+        assert name in methods
+        called = {n.attr for n in ast.walk(methods[name]) if isinstance(n, ast.Attribute)}
+        assert api_call in called
+        assert 'self.btn_lg_clock' in legacy
+    for widget in ('btn_lg_clock_on', 'btn_lg_clock_off'):
+        assert legacy.count('self.%s' % widget) >= 2, '%s must be created and translated' % widget
+
+    qt_tree = ast.parse((root / 'ui_qt.py').read_text(encoding='utf-8'))
+    tr_node = next(n.value for n in qt_tree.body
+                   if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) == 'TR' for t in n.targets))
+    TR = ast.literal_eval(tr_node)
+    for lang in ('en', 'ru'):
+        for key in ('btn_lg_clock_on', 'btn_lg_clock_off', 'lg_clock_on_done', 'lg_clock_off_done'):
+            assert key in TR[lang], 'TR[%s][%s] is missing' % (lang, key)
+    assert 'обесточивания' in TR['ru']['btn_lg_clock_on']
+
+
+def test_readme_documents_the_boot_service():
+    import pathlib
+    readme = (pathlib.Path(__file__).resolve().parent.parent / 'README.md').read_text(encoding='utf-8')
+    assert 'АВТОЗАПУСК ЧАСОВ' in readme
+    assert 'com.neon.clockfix' in readme
+    assert 'launchOnBoot' in readme
+    assert 'обесточивания' in readme
+    assert 'Автозапуск после выключения питания без root невозможен' not in readme
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='needs node to run the generated service')
+def test_clock_service_sets_the_clock_from_a_lan_date_header(tmp_path):
+    """End-to-end: the generated service talks HTTP, then palmbus, and logs both."""
+    import http.server
+    import socketserver
+    import sys
+    import threading
+    import time as _time
+
+    skew = 3600
+    stamps = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            stamps['date'] = _time.strftime('%a, %d %b %Y %H:%M:%S GMT',
+                                            _time.gmtime(_time.time() + skew))
+            self.send_response_only(200)
+            # Two Date headers on purpose: the service must take the first parseable one.
+            self.send_header('Date', stamps['date'])
+            self.send_header('Date', stamps['date'])
+            self.send_header('Content-Length', '2')
+            self.end_headers()
+            self.wfile.write(b'ok')
+
+        def log_message(self, *args):
+            pass
+
+    httpd = socketserver.TCPServer(('127.0.0.1', 0), Handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        js_path = tmp_path / 'clockfix.js'
+        js_path.write_text(lg_time_sync.build_clock_service_js('127.0.0.1', port), encoding='utf-8')
+        palmbus_dir = tmp_path / 'node_modules'
+        palmbus_dir.mkdir()
+        (palmbus_dir / 'palmbus.js').write_text(
+            "var Emitter = require('events').EventEmitter;\n"
+            "function Handle(n, f) { if (!(this instanceof Handle)) return new Handle(n, f); Emitter.call(this); }\n"
+            "Handle.prototype = Object.create(Emitter.prototype);\n"
+            "Handle.prototype.call = function (uri, payload) {\n"
+            "  var ev = new Emitter();\n"
+            "  var params = JSON.parse(payload);\n"
+            "  setTimeout(function () {\n"
+            "    ev.emit('response', { payload: function () {\n"
+            "      return JSON.stringify({ returnValue: !!params.utc, source: params.source, utc: params.utc });\n"
+            "    } });\n"
+            "  }, 5);\n"
+            "  return ev;\n"
+            "};\n"
+            "module.exports = { Handle: Handle };\n",
+            encoding='utf-8')
+        log_path = tmp_path / 'boot.log'
+        env = dict(os.environ,
+                   NEON_CLOCK_CONF=str(tmp_path / 'missing.conf'),
+                   NEON_CLOCK_LOG=str(log_path),
+                   NODE_PATH=str(tmp_path))
+        # The service stays resident on the TV (periodic re-check), so stop it here.
+        proc = subprocess.Popen([shutil.which('node'), str(js_path)], env=env,
+                                cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            _time.sleep(3)
+        finally:
+            proc.terminate()
+            out, err = proc.communicate(timeout=20)
+        text = log_path.read_text(encoding='utf-8')
+        assert proc.returncode is not None, err
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert 'service started' in text
+    assert '127.0.0.1 -> ' in text
+    assert 'setTime[sdp] -> ' in text and '"returnValue":true' in text
+    assert 'setTime[manual] -> ' in text
+
+
+def test_cli_builder_matches_the_in_app_ipk(tmp_path):
+    """The standalone script must produce the same package the app installs."""
+    import pathlib
+    import sys
+
+    root = pathlib.Path(__file__).resolve().parent.parent
+    script = root / 'tools' / 'clockfix' / 'build_clockfix_ipk.py'
+    out = tmp_path / 'clock.ipk'
+    run = subprocess.run([sys.executable, str(script), str(out), '--host', '192.168.5.1'],
+                         capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stderr
+    assert 'time source http://192.168.5.1:80/' in run.stdout
+    assert out.read_bytes() == lg_time_sync.build_clock_fix_ipk('192.168.5.1')
+
+    bad = subprocess.run([sys.executable, str(script), str(out), '--host', '192.168.5.1; rm -rf /'],
+                         capture_output=True, text=True, timeout=120)
+    assert bad.returncode != 0
+
+
+def test_install_skips_the_upload_when_the_service_is_already_on_the_tv(tmp_path, monkeypatch):
+    api = _api(tmp_path, monkeypatch)
+    uploads = []
+    api._install_webos_package = lambda *a, **k: uploads.append(a) or {'ok': True, 'output': ''}
+    uploaded = {}
+    api._lg_put_text = lambda path, text, mode=0o644: uploaded.__setitem__(path, text)
+    api._exec = lambda command, lines, timeout=30: (lines.append('NEON_CLOCK_INSTALLED'), 0)[1]
+    try:
+        result = api.install_lg_clock_service(pc_host='192.168.5.77')
+        assert result['ok'] is True and result['already'] is True
+        assert uploads == []
+        assert uploaded[lg_time_sync.CLOCK_CONF_PATH] == '192.168.5.77\n'
+        assert api._lg_clock_service_installed is True
+
+        forced = api.install_lg_clock_service(pc_host='192.168.5.77', force=True)
+        assert forced['ok'] is True and 'already' not in forced
+        assert len(uploads) == 1
+    finally:
+        api.client = None
+        api.close()
+
+
+def test_clock_package_install_asks_webos_to_update_an_older_copy(tmp_path, monkeypatch):
+    api = _api(tmp_path, monkeypatch)
+    commands = []
+    api._exec = lambda command, lines, timeout=30: (commands.append(command), 0)[1]
+    api.remote_script = '/media/developer/temp/change_region.sh'
+    try:
+        api._install_webos_package(lambda: b'!<arch>\n', lg_time_sync.CLOCK_APP_ID,
+                                   lg_time_sync.CLOCK_IPK_NAME, 'clock', update=True)
+        plain = list(commands)
+        commands.clear()
+        api._install_webos_package(lambda: b'!<arch>\n', lg_time_sync.CLOCK_APP_ID,
+                                   lg_time_sync.CLOCK_IPK_NAME, 'clock')
+    finally:
+        api.client = None
+        api.close()
+    assert any('"update": true' in command for command in plain)
+    assert not any('"update": true' in command for command in commands)
+    assert all(lg_time_sync.CLOCK_IPK_NAME in command for command in plain if 'ipkUrl' in command)

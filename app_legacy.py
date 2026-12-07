@@ -774,6 +774,19 @@ class NeonWindow(QMainWindow):
         self.lg_timesync_hint.setObjectName('HintLabel')
         self.lg_timesync_hint.setWordWrap(True)
         bl.addWidget(self.lg_timesync_hint)
+        lg_clock_row = QHBoxLayout()
+        lg_clock_row.setSpacing(10)
+        self.btn_lg_clock_on = QPushButton()
+        self.btn_lg_clock_on.setObjectName('NormalBtn')
+        self.btn_lg_clock_on.setCursor(Qt.PointingHandCursor)
+        self.btn_lg_clock_on.clicked.connect(self.install_lg_clock_service)
+        self.btn_lg_clock_off = QPushButton()
+        self.btn_lg_clock_off.setObjectName('DangerBtn')
+        self.btn_lg_clock_off.setCursor(Qt.PointingHandCursor)
+        self.btn_lg_clock_off.clicked.connect(self.remove_lg_clock_service)
+        lg_clock_row.addWidget(self.btn_lg_clock_on, 1)
+        lg_clock_row.addWidget(self.btn_lg_clock_off, 1)
+        bl.addLayout(lg_clock_row)
         left.addWidget(belet_card)
 
         # Card 4: Alem TV App (telecom.alemtv.tm)
@@ -3567,6 +3580,8 @@ class NeonWindow(QMainWindow):
         self.btn_belet_lg_remove.setText(self.t('btn_belet_lg_remove'))
         self.btn_lg_timesync.setText(self.t('btn_lg_timesync'))
         self.lg_timesync_hint.setText(self.t('lg_timesync_hint'))
+        self.btn_lg_clock_on.setText(self.t('btn_lg_clock_on'))
+        self.btn_lg_clock_off.setText(self.t('btn_lg_clock_off'))
 
         self.lbl_alem.setText(self.t('card_alemtv'))
         self.alem_desc.setText(self.t('alemtv_desc'))
@@ -4874,6 +4889,41 @@ class NeonWindow(QMainWindow):
         else:
             self.toast.show_toast(
                 str(result.get('error') or 'Не удалось выставить время ТВ.'),
+                'warn',
+            )
+
+    def install_lg_clock_service(self):
+        if not self.tv_connected:
+            self.toast.show_toast(
+                'Сначала подключитесь к телевизору.' if self.lang == 'ru' else 'Connect to the TV first.',
+                'warn',
+            )
+            return
+        self.log('$ appInstallService/dev/install com.neon.clockfix (launchOnBoot)')
+        self._run_async('tv', self.api.install_lg_clock_service,
+                        lambda r: self._on_lg_clock_service_changed(r, self.t('lg_clock_on_done')))
+
+    def remove_lg_clock_service(self):
+        if not self.tv_connected:
+            self.toast.show_toast(
+                'Сначала подключитесь к телевизору.' if self.lang == 'ru' else 'Connect to the TV first.',
+                'warn',
+            )
+            return
+        self.log('$ appInstallService/dev/remove com.neon.clockfix')
+        self._run_async('tv', self.api.remove_lg_clock_service,
+                        lambda r: self._on_lg_clock_service_changed(r, self.t('lg_clock_off_done')))
+
+    def _on_lg_clock_service_changed(self, result, done_message):
+        result = result or {}
+        for line in str(result.get('output') or '').splitlines():
+            if line.strip():
+                self.log(line)
+        if result.get('ok'):
+            self.toast.show_toast(done_message, 'info')
+        else:
+            self.toast.show_toast(
+                str(result.get('error') or self.t('lg_clock_failed')),
                 'warn',
             )
 
