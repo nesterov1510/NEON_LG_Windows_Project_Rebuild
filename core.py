@@ -664,6 +664,9 @@ class Api:
             if chmod_status != 0:
                 raise RuntimeError('Uploaded script, but chmod 755 failed. Try enabling webOS 26 developer temp path.')
             output.append('[+] Upstream script uploaded to ' + self.remote_script)
+            time_note = self._lg_auto_time_sync(output)
+            if time_note:
+                output.append(time_note)
             output.append('[+] Connected. Use Read Current before making changes.')
             self.save_settings({'tv_ip': clean_ip, 'webos26': bool(webos26)})
             self._logger.info('Connected to TV %s (webos26=%s)', clean_ip, bool(webos26))
@@ -1080,7 +1083,18 @@ class Api:
     def launch_belet_app(self):
         return self._launch_webos_app('tm.belet.webos')
 
-    def launch_belet_lg_client(self):
+    def launch_belet_lg_client(self, ensure_time=True):
+        """Launch the webOS Belet client, repairing the TV clock first when asked.
+
+        A TV that booted at 1970 cannot validate Belet's HTTPS, so the app opens on the
+        brand logo. A quick luna clock write before the launch makes the first screen
+        work; its own failure never blocks the launch.
+        """
+        if ensure_time:
+            try:
+                self.sync_lg_time(keep_synced=False, quiet=True)
+            except Exception:
+                pass
         return self._launch_webos_app(belet_lg_client.APP_ID)
 
     def _remove_webos_app(self, app_id, label):
@@ -1181,13 +1195,45 @@ class Api:
             source.start()
         return source
 
-    def sync_lg_time(self, persist=True, keep_synced=True):
-        """Set the webOS clock from this PC and keep it synced (Developer Mode SSH).
+    def _lg_auto_time_sync(self, output):
+        """Repair a TV clock that came back at 1970 — right after connecting.
 
-        LG TVs that lose the clock boot at 1970; every HTTPS request then fails and the
-        Belet client shows the brand logo instead of posters. webOS has no client-side
-        clock bridge, so the date is written at system level and a small watchdog keeps
-        it aligned with the PC.
+        A single ``date`` probe decides; only a TV that is off by more than the ±5 s
+        tolerance is touched, so a healthy set connects as fast as before.
+        """
+        if not self.client:
+            return ''
+        try:
+            tv_epoch = self._lg_tv_epoch()
+        except Exception:
+            return ''
+        if tv_epoch is None:
+            return ''
+        drift = tv_epoch - int(time.time())
+        if abs(drift) <= lg_time_sync.DRIFT_OK_SECONDS:
+            return ''
+        try:
+            result = self.sync_lg_time(keep_synced=True, quiet=True)
+        except Exception:
+            return ''
+        for line in str(result.get('output') or '').splitlines():
+            if line.strip():
+                output.append(line)
+        if result.get('ok'):
+            return '[+] Часы ТВ поправлены по ПК (%s).' % lg_time_sync.describe_drift(tv_epoch, int(time.time()))
+        return '[!] Часы ТВ не удалось поправить: %s' % (result.get('error') or 'luna отказал')
+
+    def sync_lg_time(self, persist=None, keep_synced=True, quiet=False):
+        """Set the webOS clock from this PC through Developer Mode (no root needed).
+
+        ``date -s`` and the Homebrew boot hook both need root, so on a Developer Mode
+        set they fail with EACCES ("errno 13"). webOS still exposes the luna method
+        ``clock/setTime`` to ordinary sessions — the same bus ``change_region.sh``
+        already drives from the ``prisoner`` shell — so the clock is written through
+        palmbus/luna and every helper file goes into the writable Developer Mode temp
+        folder next to ``change_region.sh``. The watchdog keeps following this PC while
+        the TV is on; NEON re-applies the saved time on the next connect and before it
+        launches Belet on the TV.
         """
         if not self.client:
             return {'ok': False, 'disconnected': True, 'error': 'Not connected to a TV.',
@@ -1206,30 +1252,39 @@ class Api:
             lg_time_sync.format_utc_stamp(before) + ' UTC' if before else 'не удалось прочитать'))
         lines.append('[i] Расхождение: %s' % lg_time_sync.describe_drift(before, pc_epoch))
 
+        tdir = self._tv_temp_dir()
+        script_path = tdir + '/' + lg_time_sync.WATCHDOG_NAME
+        js_path = tdir + '/' + lg_time_sync.SETTIME_JS_NAME
         after = before
         method = ''
         try:
-            for command in lg_time_sync.build_set_time_commands(pc_epoch):
+            self._lg_put_text(js_path, lg_time_sync.build_settime_js(), 0o644)
+
+            # Direct ladder: each candidate is tried until the TV clock matches the PC.
+            already_ok = before is not None and abs(before - pc_epoch) <= lg_time_sync.DRIFT_OK_SECONDS
+            for command in ([] if already_ok else lg_time_sync.build_set_time_commands(pc_epoch, tdir)):
                 probe = []
-                self._exec(command, probe, timeout=20)
+                self._exec(command, probe, timeout=25)
                 after = self._lg_tv_epoch()
                 if after is not None and abs(after - pc_epoch) <= lg_time_sync.DRIFT_OK_SECONDS:
                     method = command
+                    if any('NEON_TIME_OK' in line for line in probe):
+                        method = next(line for line in probe if 'NEON_TIME_OK' in line)
                     break
-            if not method:
-                after = self._lg_tv_epoch()
+            if after is None:
+                after = before
 
             clock_ok = after is not None and abs(after - pc_epoch) <= lg_time_sync.DRIFT_OK_SECONDS
-            if clock_ok:
-                lines.append('[+] Часы ТВ выставлены: %s UTC (%s)' % (
-                    lg_time_sync.format_utc_stamp(after), method.split(' -s ')[0].split(';')[0].strip()))
-                try:
-                    self._exec('hwclock -w 2>/dev/null || true', lines, timeout=12)
-                except Exception:
-                    pass
+            if clock_ok and already_ok:
+                lines.append('[+] Часы ТВ уже совпадают с ПК: %s UTC' % lg_time_sync.format_utc_stamp(after))
+            elif clock_ok:
+                lines.append('[+] Часы ТВ выставлены: %s UTC' % lg_time_sync.format_utc_stamp(after))
+                if method:
+                    lines.append('[i] Способ: %s' % method)
             else:
-                lines.append('[!] Не удалось записать время ТВ (нет прав на смену системных часов).')
-                lines.append('[i] Проверьте, что Developer Mode включён, а SSH-сессия — под пользователем prisoner (root).')
+                lines.append('[!] Не удалось записать время ТВ через luna.')
+                lines.append('[i] Проверьте, что Developer Mode включён и SSH-сессия открыта '
+                             'под пользователем prisoner; права root не нужны.')
 
             watchdog_running = False
             pc_host = self._lg_pc_lan_ip()
@@ -1237,57 +1292,27 @@ class Api:
             if keep_synced and pc_host:
                 try:
                     source_port = self._lg_time_source().port
-                    script = lg_time_sync.build_watchdog_script(pc_host, source_port)
-                    self._lg_put_text(lg_time_sync.WATCHDOG_PATH, script, 0o755)
-                    self._lg_put_text(lg_time_sync.STAMP_PATH, '%d\n' % (after or pc_epoch), 0o644)
+                    script = lg_time_sync.build_watchdog_script(pc_host, source_port, tdir)
+                    self._lg_put_text(script_path, script, 0o755)
                     launch = []
-                    self._exec(lg_time_sync.build_launch_command(), launch, timeout=20)
+                    self._exec(lg_time_sync.build_launch_command(script_path), launch, timeout=25)
                     watchdog_running = any('NEON_WATCHDOG_RUNNING' in line for line in launch)
-                    lines.append('[+] Сторож времени запущен на ТВ; источник: http://%s:%d/time.txt' % (
-                        pc_host, source_port))
                     if watchdog_running:
-                        lines.append('[+] Процесс подтверждён на ТВ (pgrep).')
+                        lines.append('[+] Сторож времени запущен на ТВ; источник: http://%s:%d/time.txt'
+                                     % (pc_host, source_port))
+                    else:
+                        lines.append('[i] Сторож запущен, но подтверждение из pgrep не пришло.')
+                    lines.append('[i] Файлы на ТВ: %s, %s' % (script_path, js_path))
                 except Exception as exc:
                     lines.append('[!] Сторож времени не установлен: %s' % exc)
             elif keep_synced:
                 lines.append('[!] LAN-адрес ПК не определён — сторож времени пропущен.')
 
-            persistent = False
-            hook_note = ''
-            if persist:
-                try:
-                    check = []
-                    self._exec(
-                        'if [ -d %s ]; then echo NEON_HOMEBREW_INIT; '
-                        'elif [ -f %s ]; then echo NEON_HOMEBREW_STARTUP; '
-                        'else echo NEON_NO_HOOK; fi' % (
-                            lg_time_sync.HOMEBREW_INIT_DIR, lg_time_sync.HOMEBREW_STARTUP),
-                        check, timeout=15)
-                    mode = next((line.strip() for line in check
-                                 if line.strip().startswith('NEON_')), '')
-                    if mode == 'NEON_HOMEBREW_INIT':
-                        self._lg_put_text(lg_time_sync.HOMEBREW_INIT_DIR + '/neon-timesync',
-                                          lg_time_sync.build_init_script(), 0o755)
-                        persistent = True
-                        hook_note = 'автозапуск через Homebrew init.d'
-                    elif mode == 'NEON_HOMEBREW_STARTUP':
-                        append = []
-                        self._exec(
-                            'grep -q neon_timesync.sh %s 2>/dev/null || '
-                            'echo "[ -x %s ] && (setsid sh %s >/dev/null 2>&1 &)" >> %s' % (
-                                lg_time_sync.HOMEBREW_STARTUP, lg_time_sync.WATCHDOG_PATH,
-                                lg_time_sync.WATCHDOG_PATH, lg_time_sync.HOMEBREW_STARTUP),
-                            append, timeout=15)
-                        persistent = True
-                        hook_note = 'автозапуск через Homebrew startup.sh'
-                    else:
-                        hook_note = ('автозапуск недоступен: нужен Homebrew Channel '
-                                     '(/var/lib/webosbrew); сторож работает до перезагрузки ТВ')
-                except Exception as exc:
-                    hook_note = 'автозапуск не установлен: %s' % exc
-                lines.append(('[+] ' if persistent else '[i] ') + hook_note)
+            hook_note = ('автозапуск после выключения питания без root недоступен; время '
+                         'восстанавливается при каждом подключении NEON и перед запуском Belet')
+            lines.append('[i] ' + hook_note)
 
-            return {
+            result = {
                 'ok': bool(clock_ok),
                 'error': '' if clock_ok else 'Не удалось выставить время телевизора.',
                 'output': '\n'.join(lines),
@@ -1298,9 +1323,14 @@ class Api:
                 'method': method,
                 'watchdog': watchdog_running,
                 'time_source_port': source_port,
-                'persistent': persistent,
+                'persistent': False,
                 'hook': hook_note,
+                'script': script_path,
+                'quiet': bool(quiet),
             }
+            if quiet:
+                result['output'] = '\n'.join(line for line in lines if line.startswith('[!]'))
+            return result
         except Exception as exc:
             lines.append('[!] ' + str(exc))
             return {'ok': False, 'error': str(exc), 'output': '\n'.join(lines)}

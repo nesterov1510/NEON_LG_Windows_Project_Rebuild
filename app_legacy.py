@@ -4862,14 +4862,12 @@ class NeonWindow(QMainWindow):
                 self.log(line)
         if result.get('ok'):
             message = (
-                'Время ТВ выставлено по ПК (%s). Сторож: %s.' % (
-                    'автозапуск' if result.get('persistent') else 'до перезагрузки',
-                    'запущен' if result.get('watchdog') else 'не запущен',
+                'Время ТВ выставлено по ПК. Сторож: %s.' % (
+                    'работает' if result.get('watchdog') else 'не подтверждён',
                 )
                 if self.lang == 'ru'
-                else 'TV clock set from the PC (%s). Watchdog: %s.' % (
-                    'boot hook' if result.get('persistent') else 'until reboot',
-                    'running' if result.get('watchdog') else 'not running',
+                else 'TV clock set from the PC. Watchdog: %s.' % (
+                    'running' if result.get('watchdog') else 'not confirmed',
                 )
             )
             self.toast.show_toast(message, 'info')
