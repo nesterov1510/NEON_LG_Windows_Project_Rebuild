@@ -765,6 +765,15 @@ class NeonWindow(QMainWindow):
         blg_row.addWidget(self.btn_belet_lg_launch, 1)
         blg_row.addWidget(self.btn_belet_lg_remove, 1)
         bl.addLayout(blg_row)
+        self.btn_lg_timesync = QPushButton()
+        self.btn_lg_timesync.setObjectName('NormalBtn')
+        self.btn_lg_timesync.setCursor(Qt.PointingHandCursor)
+        self.btn_lg_timesync.clicked.connect(self.sync_lg_time)
+        bl.addWidget(self.btn_lg_timesync)
+        self.lg_timesync_hint = QLabel()
+        self.lg_timesync_hint.setObjectName('HintLabel')
+        self.lg_timesync_hint.setWordWrap(True)
+        bl.addWidget(self.lg_timesync_hint)
         left.addWidget(belet_card)
 
         # Card 4: Alem TV App (telecom.alemtv.tm)
@@ -3556,6 +3565,8 @@ class NeonWindow(QMainWindow):
         self.btn_belet_lg_install.setText(self.t('btn_belet_lg_install'))
         self.btn_belet_lg_launch.setText(self.t('btn_belet_lg_launch'))
         self.btn_belet_lg_remove.setText(self.t('btn_belet_lg_remove'))
+        self.btn_lg_timesync.setText(self.t('btn_lg_timesync'))
+        self.lg_timesync_hint.setText(self.t('lg_timesync_hint'))
 
         self.lbl_alem.setText(self.t('card_alemtv'))
         self.alem_desc.setText(self.t('alemtv_desc'))
@@ -4833,6 +4844,40 @@ class NeonWindow(QMainWindow):
             'Новый клиент Belet запущен на LG.' if self.lang == 'ru' else 'New Belet client launched on the LG TV.',
             'info',
         ) if r.get('ok') else None)
+
+    def sync_lg_time(self):
+        if not self.tv_connected:
+            self.toast.show_toast(
+                'Сначала подключитесь к телевизору.' if self.lang == 'ru' else 'Connect to the TV first.',
+                'warn',
+            )
+            return
+        self.log('$ date -u -s "@$(date +%s)" (время ТВ = время ПК)')
+        self._run_async('tv', self.api.sync_lg_time, self._on_lg_time_synced)
+
+    def _on_lg_time_synced(self, result):
+        result = result or {}
+        for line in str(result.get('output') or '').splitlines():
+            if line.strip():
+                self.log(line)
+        if result.get('ok'):
+            message = (
+                'Время ТВ выставлено по ПК (%s). Сторож: %s.' % (
+                    'автозапуск' if result.get('persistent') else 'до перезагрузки',
+                    'запущен' if result.get('watchdog') else 'не запущен',
+                )
+                if self.lang == 'ru'
+                else 'TV clock set from the PC (%s). Watchdog: %s.' % (
+                    'boot hook' if result.get('persistent') else 'until reboot',
+                    'running' if result.get('watchdog') else 'not running',
+                )
+            )
+            self.toast.show_toast(message, 'info')
+        else:
+            self.toast.show_toast(
+                str(result.get('error') or 'Не удалось выставить время ТВ.'),
+                'warn',
+            )
 
     def remove_lg_belet_client(self):
         if not self.tv_connected:

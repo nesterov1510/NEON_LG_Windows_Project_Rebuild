@@ -2220,12 +2220,56 @@ __TV_SIGN_OUT_JS__  // Settings Screen
     if (countVal) countVal.textContent = authData.channels.length + " каналов";
   }
 
+  // MAC fields are prefilled with the stored terminal MAC, so editing them used to
+  // splice new symbols into the middle of the existing address ("digits appear by
+  // themselves" after the first two characters). The field is now append-only and
+  // masked: only hex digits are kept, colons are re-inserted every two characters,
+  // and focusing the field selects the whole value so the first key replaces it.
+  function macHex(value) {
+    return String(value || "").toUpperCase().replace(/[^0-9A-F]/g, "").slice(0, 12);
+  }
+
+  function formatMacValue(value) {
+    var hex = macHex(value);
+    var parts = [];
+    var i;
+    for (i = 0; i < hex.length; i += 2) parts.push(hex.substr(i, 2));
+    return parts.join(":");
+  }
+
+  window.formatMacInput = function(el) {
+    if (!el) return;
+    el.value = formatMacValue(el.value);
+    try {
+      if (typeof el.setSelectionRange === "function") {
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    } catch (e) {}
+  };
+
+  window.selectMacField = function(el) {
+    if (!el) return;
+    setTimeout(function () {
+      try { el.select(); } catch (e) {}
+    }, 0);
+  };
+
   window.applyCustomMac = function() {
     var inp = document.getElementById("customMacInput");
+    var errEl = document.getElementById("customMacErr");
+    var hex;
     if (!inp || !inp.value.trim()) return;
-    var mac = inp.value.trim().toUpperCase();
-    currentMac = mac;
-    localStorage.setItem("alem_mac", mac);
+    hex = macHex(inp.value);
+    inp.value = formatMacValue(hex);
+    if (hex.length !== 12) {
+      if (errEl) {
+        errEl.style.color = "#ff7485";
+        errEl.textContent = "MAC должен состоять из 12 hex-символов (например 00:1A:79:12:34:56).";
+      }
+      return;
+    }
+    currentMac = formatMacValue(hex);
+    localStorage.setItem("alem_mac", currentMac);
     localStorage.removeItem("alem_sid");
     sessionId = null;
     closeSettings();
@@ -2274,11 +2318,13 @@ __TV_SIGN_OUT_JS__  // Settings Screen
     // Swift SessionStore.signIn: macaddr:null + create_macaddr:true when no
     // bound terminal yet; the server assigns the MAC. Encrypted call.
     var macInput = document.getElementById("loginMac");
-    var enteredMac = macInput ? macInput.value.trim().toUpperCase() : "";
-    if (enteredMac && !/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/.test(enteredMac)) {
-      if (errMsg) errMsg.textContent = "Введите MAC в формате 00:1A:79:XX:XX:XX или оставьте поле пустым.";
+    var enteredHex = macInput ? macHex(macInput.value) : "";
+    if (enteredHex && enteredHex.length !== 12) {
+      if (errMsg) errMsg.textContent = "Введите MAC из 12 hex-символов (двоеточия необязательны) или оставьте поле пустым.";
       return;
     }
+    var enteredMac = enteredHex ? formatMacValue(enteredHex) : "";
+    if (macInput) macInput.value = enteredMac;
     var storedMac = enteredMac || getStoredMac();
     jsonRpc("register_terminal", {
       username: u,
@@ -2882,9 +2928,10 @@ __CSS__
       <div class="form-group">
         <label class="form-label">Идентификатор терминала (MAC-адрес привязки)</label>
         <div style="display:flex;gap:10px;">
-          <input id="customMacInput" class="form-input focusable" type="text" placeholder="00:1A:79:XX:XX:XX" style="flex:1;">
+          <input id="customMacInput" class="form-input focusable" type="text" placeholder="00:1A:79:XX:XX:XX" style="flex:1;" autocomplete="off" spellcheck="false" oninput="formatMacInput(this)" onfocus="selectMacField(this)">
           <button class="btn focusable" onclick="applyCustomMac()">Применить MAC</button>
         </div>
+        <div id="customMacErr" style="font-size:15px;color:#94a3b8;">Введите 12 символов MAC; двоеточия подставляются сами.</div>
       </div>
       <div class="info-row">
         <span class="info-lbl">Текущий MAC устройства:</span>
@@ -2927,7 +2974,7 @@ __CSS__
       </div>
       <div class="form-group">
         <label class="form-label">MAC привязки (необязательно)</label>
-        <input id="loginMac" class="form-input focusable" type="text" placeholder="00:1A:79:XX:XX:XX">
+        <input id="loginMac" class="form-input focusable" type="text" placeholder="00:1A:79:XX:XX:XX" autocomplete="off" spellcheck="false" oninput="formatMacInput(this)" onfocus="selectMacField(this)">
         <div style="font-size:15px;color:#94a3b8;">Оставьте пустым для назначения сервером или введите MAC, выданный оператором.</div>
       </div>
       <div id="loginErrMsg" style="font-size:16px;color:#ff7485;min-height:22px;"></div>
