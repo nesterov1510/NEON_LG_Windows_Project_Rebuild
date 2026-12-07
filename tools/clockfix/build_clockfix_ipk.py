@@ -34,7 +34,7 @@ APP_ID = 'com.neon.clockfix'
 # webOS refuses a service whose id equals the app id ("Service id should start with
 # app id"): it must be the app id plus a dot and a name, like tm.belet.neonclient.qr.
 SERVICE_ID = APP_ID + '.boot'
-APP_VERSION = '1.0.0'
+APP_VERSION = '1.0.1'
 DEFAULT_HOST = '192.168.5.1'
 DEFAULT_PORT = 80
 MTIME = 1700000000
@@ -68,16 +68,18 @@ SERVICE_JS = r""""use strict";
  */
 var http = require("http");
 var fs = require("fs");
-var LOG = "/media/developer/temp/neon_boot.log";
+// /tmp is tmpfs and always writable; /media may still be unmounted when a boot
+// service starts, so log to both and never fail on the first one.
+var LOGS = ["/tmp/neon_boot.log", "/media/developer/temp/neon_boot.log"];
 var HOST = "%HOST%";
 var PORT = %PORT%;
 var SETTIME = "luna://com.webos.service.systemservice/clock/setTime";
 
 function log(msg) {
-  try {
-    fs.appendFileSync(LOG, new Date().toISOString() + " [" + require("os").hostname() +
-      "] " + msg + "\n");
-  } catch (e) { /* nothing else we can do */ }
+  var line = new Date().toISOString() + " [" + require("os").hostname() + "] " + msg + "\n";
+  for (var i = 0; i < LOGS.length; i++) {
+    try { fs.appendFileSync(LOGS[i], line); } catch (e) { /* path not ready yet */ }
+  }
 }
 
 log("service started, system clock=" + Math.floor(Date.now() / 1000));
