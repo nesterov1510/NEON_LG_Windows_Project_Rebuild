@@ -33,6 +33,7 @@ import vless
 import happ_client
 import msb_callback
 import belet_lg_client
+import lg_time_sync
 from local_tv_packages import read_package, validate_ipk, validate_tizen_package, validate_wgt
 from samsung_catalog import (
     CATALOG_REPO_URL,
@@ -156,6 +157,7 @@ class Api:
         self._sam_log_lock = threading.Lock()
         self._samsung_auth_stop = threading.Event()
         self._samsung_time_server = SamsungTimeOverrideServer(log_cb=self._sam_log)
+        self._lg_time_source_server = None
         self._logger = self._setup_logger()
         self._hisense_logs = []
         self._hisense_log_lock = threading.Lock()
@@ -1115,6 +1117,193 @@ class Api:
 
     def remove_belet_lg_client(self):
         return self._remove_webos_app(belet_lg_client.APP_ID, f'Belet LG client ({belet_lg_client.APP_ID})')
+
+    def _lg_tv_epoch(self):
+        """Current Unix time of the connected webOS TV, or ``None``."""
+        lines = []
+        try:
+            self._exec("date -u +%s 2>/dev/null || date +%s", lines, timeout=12)
+        except Exception:
+            return None
+        for line in lines:
+            stamp = lg_time_sync.parse_epoch(line)
+            if stamp is not None:
+                return stamp
+        return None
+
+    def _lg_put_text(self, remote_path, text, mode=0o644):
+        """Upload an LF-only text file (and set its mode) through the open SSH session."""
+        payload = lg_time_sync.build_upload_script(text).encode('utf-8')
+        handle, local_path = tempfile.mkstemp(prefix='neon_lg_file_')
+        try:
+            os.write(handle, payload)
+            os.close(handle)
+            handle = None
+            sftp = self.client.open_sftp()
+            try:
+                sftp.put(local_path, remote_path)
+                try:
+                    sftp.chmod(remote_path, mode)
+                except Exception:
+                    pass
+            finally:
+                sftp.close()
+        finally:
+            if handle is not None:
+                try:
+                    os.close(handle)
+                except OSError:
+                    pass
+            try:
+                os.unlink(local_path)
+            except OSError:
+                pass
+
+    def _lg_pc_lan_ip(self):
+        """LAN address of this PC as seen by the TV (the watchdog polls it)."""
+        try:
+            transport = self.client.get_transport()
+            sock = getattr(transport, 'sock', None)
+            address = sock.getsockname()[0] if sock is not None else ''
+        except Exception:
+            address = ''
+        if lg_time_sync.valid_host(address):
+            return address
+        return ''
+
+    def _lg_time_source(self):
+        """Shared LAN time endpoint used by the on-TV watchdog (started on demand)."""
+        source = self._lg_time_source_server
+        if source is None:
+            source = lg_time_sync.TimeSourceServer()
+            self._lg_time_source_server = source
+        if not source.running:
+            source.start()
+        return source
+
+    def sync_lg_time(self, persist=True, keep_synced=True):
+        """Set the webOS clock from this PC and keep it synced (Developer Mode SSH).
+
+        LG TVs that lose the clock boot at 1970; every HTTPS request then fails and the
+        Belet client shows the brand logo instead of posters. webOS has no client-side
+        clock bridge, so the date is written at system level and a small watchdog keeps
+        it aligned with the PC.
+        """
+        if not self.client:
+            return {'ok': False, 'disconnected': True, 'error': 'Not connected to a TV.',
+                    'output': '[!] Not connected.'}
+        transport = self.client.get_transport() if hasattr(self.client, 'get_transport') else None
+        if transport is not None and not transport.is_active():
+            self.disconnect_tv()
+            return {'ok': False, 'disconnected': True, 'error': 'TV SSH session closed. Reconnect first.',
+                    'output': '[!] SSH session closed.'}
+
+        payload = lg_time_sync.pc_time_payload()
+        pc_epoch = payload['epoch']
+        lines = ['[+] Время ПК: %s (%d)' % (payload['local'] + ' UTC', pc_epoch)]
+        before = self._lg_tv_epoch()
+        lines.append('[i] Время ТВ до правки: %s' % (
+            lg_time_sync.format_utc_stamp(before) + ' UTC' if before else 'не удалось прочитать'))
+        lines.append('[i] Расхождение: %s' % lg_time_sync.describe_drift(before, pc_epoch))
+
+        after = before
+        method = ''
+        try:
+            for command in lg_time_sync.build_set_time_commands(pc_epoch):
+                probe = []
+                self._exec(command, probe, timeout=20)
+                after = self._lg_tv_epoch()
+                if after is not None and abs(after - pc_epoch) <= lg_time_sync.DRIFT_OK_SECONDS:
+                    method = command
+                    break
+            if not method:
+                after = self._lg_tv_epoch()
+
+            clock_ok = after is not None and abs(after - pc_epoch) <= lg_time_sync.DRIFT_OK_SECONDS
+            if clock_ok:
+                lines.append('[+] Часы ТВ выставлены: %s UTC (%s)' % (
+                    lg_time_sync.format_utc_stamp(after), method.split(' -s ')[0].split(';')[0].strip()))
+                try:
+                    self._exec('hwclock -w 2>/dev/null || true', lines, timeout=12)
+                except Exception:
+                    pass
+            else:
+                lines.append('[!] Не удалось записать время ТВ (нет прав на смену системных часов).')
+                lines.append('[i] Проверьте, что Developer Mode включён, а SSH-сессия — под пользователем prisoner (root).')
+
+            watchdog_running = False
+            pc_host = self._lg_pc_lan_ip()
+            source_port = 0
+            if keep_synced and pc_host:
+                try:
+                    source_port = self._lg_time_source().port
+                    script = lg_time_sync.build_watchdog_script(pc_host, source_port)
+                    self._lg_put_text(lg_time_sync.WATCHDOG_PATH, script, 0o755)
+                    self._lg_put_text(lg_time_sync.STAMP_PATH, '%d\n' % (after or pc_epoch), 0o644)
+                    launch = []
+                    self._exec(lg_time_sync.build_launch_command(), launch, timeout=20)
+                    watchdog_running = any('NEON_WATCHDOG_RUNNING' in line for line in launch)
+                    lines.append('[+] Сторож времени запущен на ТВ; источник: http://%s:%d/time.txt' % (
+                        pc_host, source_port))
+                    if watchdog_running:
+                        lines.append('[+] Процесс подтверждён на ТВ (pgrep).')
+                except Exception as exc:
+                    lines.append('[!] Сторож времени не установлен: %s' % exc)
+            elif keep_synced:
+                lines.append('[!] LAN-адрес ПК не определён — сторож времени пропущен.')
+
+            persistent = False
+            hook_note = ''
+            if persist:
+                try:
+                    check = []
+                    self._exec(
+                        'if [ -d %s ]; then echo NEON_HOMEBREW_INIT; '
+                        'elif [ -f %s ]; then echo NEON_HOMEBREW_STARTUP; '
+                        'else echo NEON_NO_HOOK; fi' % (
+                            lg_time_sync.HOMEBREW_INIT_DIR, lg_time_sync.HOMEBREW_STARTUP),
+                        check, timeout=15)
+                    mode = next((line.strip() for line in check
+                                 if line.strip().startswith('NEON_')), '')
+                    if mode == 'NEON_HOMEBREW_INIT':
+                        self._lg_put_text(lg_time_sync.HOMEBREW_INIT_DIR + '/neon-timesync',
+                                          lg_time_sync.build_init_script(), 0o755)
+                        persistent = True
+                        hook_note = 'автозапуск через Homebrew init.d'
+                    elif mode == 'NEON_HOMEBREW_STARTUP':
+                        append = []
+                        self._exec(
+                            'grep -q neon_timesync.sh %s 2>/dev/null || '
+                            'echo "[ -x %s ] && (setsid sh %s >/dev/null 2>&1 &)" >> %s' % (
+                                lg_time_sync.HOMEBREW_STARTUP, lg_time_sync.WATCHDOG_PATH,
+                                lg_time_sync.WATCHDOG_PATH, lg_time_sync.HOMEBREW_STARTUP),
+                            append, timeout=15)
+                        persistent = True
+                        hook_note = 'автозапуск через Homebrew startup.sh'
+                    else:
+                        hook_note = ('автозапуск недоступен: нужен Homebrew Channel '
+                                     '(/var/lib/webosbrew); сторож работает до перезагрузки ТВ')
+                except Exception as exc:
+                    hook_note = 'автозапуск не установлен: %s' % exc
+                lines.append(('[+] ' if persistent else '[i] ') + hook_note)
+
+            return {
+                'ok': bool(clock_ok),
+                'error': '' if clock_ok else 'Не удалось выставить время телевизора.',
+                'output': '\n'.join(lines),
+                'pc_epoch': pc_epoch,
+                'tv_before': before,
+                'tv_after': after,
+                'drift': None if (before is None) else (before - pc_epoch),
+                'method': method,
+                'watchdog': watchdog_running,
+                'time_source_port': source_port,
+                'persistent': persistent,
+                'hook': hook_note,
+            }
+        except Exception as exc:
+            lines.append('[!] ' + str(exc))
+            return {'ok': False, 'error': str(exc), 'output': '\n'.join(lines)}
 
     def _normalize_portal_url(self, url):
         u = (url or ALEMTV_DEFAULT_PORTAL).strip()
@@ -4570,6 +4759,13 @@ class Api:
             self._samsung_time_server.stop()
         except Exception:
             pass
+        lg_source = getattr(self, '_lg_time_source_server', None)
+        if lg_source is not None:
+            try:
+                lg_source.stop()
+            except Exception:
+                pass
+            self._lg_time_source_server = None
         try:
             self._hisense_ctrl.close()
         except Exception:

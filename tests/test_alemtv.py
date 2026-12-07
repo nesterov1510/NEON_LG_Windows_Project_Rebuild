@@ -1139,3 +1139,103 @@ def test_launchers_persist_webview_profile():
         assert 'private_mode=False' in src, f'{name}: must disable pywebview private mode'
         assert 'storage_path' in src, f'{name}: must pass a persistent storage_path'
         assert 'webview_storage_path' in src, f'{name}: must define a storage path helper'
+
+
+def test_alemtv_mac_autocolon_and_validation():
+    """MAC fields insert colons automatically after every two hex characters.
+
+    The user asked for the separators to appear by themselves; the same helper also
+    normalises pasted values ("001a79123456", "00-1A-79 12 34 56", lowercase) and
+    refuses to apply a MAC that is not exactly 12 hex digits.
+    """
+    import json
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+    from alemtv_app import build_alemtv_js
+
+    node_bin = shutil.which('node')
+    if not node_bin:
+        pytest.skip("Node.js not available in environment")
+
+    js = build_alemtv_js()
+    runner = '''
+var store = {};
+var bootCalls = 0;
+var errEl = { textContent: '', style: {} };
+var macEl = { value: '', setSelectionRange: function() {} };
+var document = {
+  readyState: 'loading',
+  addEventListener: function() {},
+  getElementById: function(id) {
+    if (id === 'customMacInput') return macEl;
+    if (id === 'customMacErr') return errEl;
+    return { value: '', textContent: '', style: {}, classList: { add: function(){}, remove: function(){} }, querySelectorAll: function() { return []; }, appendChild: function(){} };
+  },
+  querySelectorAll: function() { return []; },
+  createElement: function() { return { style: {}, classList: { add: function(){}, remove: function(){} }, dataset: {}, appendChild: function(){} }; }
+};
+var localStorage = {
+  getItem: function(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+  setItem: function(k, v) { store[k] = String(v); },
+  removeItem: function(k) { delete store[k]; }
+};
+var window = { addEventListener: function() {} };
+__JS__
+
+function type(text) {
+  macEl.value = text;
+  window.formatMacInput(macEl);
+  return macEl.value;
+}
+
+var cases = [
+  ['0', '0'],
+  ['00', '00'],
+  ['001', '00:1'],
+  ['001A', '00:1A'],
+  ['001a79', '00:1A:79'],
+  ['001a79123456', '00:1A:79:12:34:56'],
+  ['00:1a:79:12:34:56', '00:1A:79:12:34:56'],
+  ['00-1A-79 12 34 56', '00:1A:79:12:34:56'],
+  ['00:1A:79:12:34:56:78:9A', '00:1A:79:12:34:56'],
+  ['zz00aa', '00:AA']
+];
+cases.forEach(function(pair) {
+  var got = type(pair[0]);
+  if (got !== pair[1]) throw new Error('formatMacInput(' + JSON.stringify(pair[0]) + ') -> ' + JSON.stringify(got) + ' expected ' + JSON.stringify(pair[1]));
+});
+
+// A short MAC must be rejected with a visible hint and must not touch storage.
+macEl.value = '00:1a:79';
+window.applyCustomMac();
+if (errEl.style.color !== '#ff7485') throw new Error('short MAC must show the red hint, color=' + errEl.style.color);
+if (String(errEl.textContent).indexOf('12') === -1) throw new Error('short MAC hint must mention 12 characters');
+if (macEl.value !== '00:1A:79') throw new Error('short MAC must be reformatted in place: ' + macEl.value);
+if (store.alem_mac) throw new Error('short MAC must not be persisted: ' + JSON.stringify(store));
+
+// An empty field is a no-op: no crash, no stored MAC.
+macEl.value = '   ';
+window.applyCustomMac();
+if (store.alem_mac) throw new Error('empty field must not persist a MAC');
+
+process.exit(0);
+'''
+    head, tail = runner.split('__JS__')
+    runner = head + js + tail
+    fd, tf_path = tempfile.mkstemp(suffix='.js')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(runner)
+        p = subprocess.run([node_bin, tf_path], capture_output=True, text=True, timeout=30)
+        assert p.returncode == 0, f"MAC auto-colon test failed:\nSTDOUT: {p.stdout}\nSTDERR: {p.stderr}"
+    finally:
+        if os.path.exists(tf_path):
+            os.remove(tf_path)
+
+    # Login accepts colons-optional input and rewrites the field before the RPC.
+    assert 'var enteredHex = macInput ? macHex(macInput.value) : "";' in js
+    assert 'var enteredMac = enteredHex ? formatMacValue(enteredHex) : "";' in js
+    assert 'if (macInput) macInput.value = enteredMac;' in js
+    assert 'macaddr: storedMac' in js
