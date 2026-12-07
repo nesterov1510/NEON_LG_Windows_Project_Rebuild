@@ -688,7 +688,14 @@ def test_install_skips_the_upload_when_the_service_is_already_on_the_tv(tmp_path
     api._install_webos_package = lambda *a, **k: uploads.append(a) or {'ok': True, 'output': ''}
     uploaded = {}
     api._lg_put_text = lambda path, text, mode=0o644: uploaded.__setitem__(path, text)
-    api._exec = lambda command, lines, timeout=30: (lines.append('NEON_CLOCK_INSTALLED'), 0)[1]
+    seen_version = {'value': lg_time_sync.CLOCK_APP_VERSION}
+
+    def fake_exec(command, lines, timeout=30):
+        lines.append('NEON_CLOCK_INSTALLED')
+        lines.append('{"id": "com.neon.clockfix", "version": "%s"}' % seen_version['value'])
+        return 0
+
+    api._exec = fake_exec
     try:
         result = api.install_lg_clock_service(pc_host='192.168.5.77')
         assert result['ok'] is True and result['already'] is True
@@ -698,6 +705,13 @@ def test_install_skips_the_upload_when_the_service_is_already_on_the_tv(tmp_path
 
         forced = api.install_lg_clock_service(pc_host='192.168.5.77', force=True)
         assert forced['ok'] is True and 'already' not in forced
+        assert len(uploads) == 1
+
+        # an older package on the TV is replaced, not trusted
+        uploads.clear()
+        seen_version['value'] = '1.0.1'
+        upgraded = api.install_lg_clock_service(pc_host='192.168.5.77')
+        assert upgraded['ok'] is True and 'already' not in upgraded
         assert len(uploads) == 1
     finally:
         api.client = None
@@ -722,3 +736,166 @@ def test_clock_package_install_asks_webos_to_update_an_older_copy(tmp_path, monk
     assert any('"update": true' in command for command in plain)
     assert not any('"update": true' in command for command in commands)
     assert all(lg_time_sync.CLOCK_IPK_NAME in command for command in plain if 'ipkUrl' in command)
+
+
+def test_service_js_ships_the_media_proxy():
+    js = lg_time_sync.build_clock_service_js('192.168.5.50')
+    assert '/__proxy/' in js and '/__ping' in js
+    assert '127.0.0.1' in js
+    assert 'rejectUnauthorized: false' in js, 'posters must survive a rejected image-host certificate'
+    assert 'Access-Control-Allow-Origin' in js, 'hls.js/segment fetches need CORS'
+    assert 'belet\\.me|belet\\.tm|beletapis\\.com' in js, 'only Belet hosts may be proxied'
+    assert 'NEON_CLOCK_PROXY_UPSTREAM' in js
+    assert '"Referer"' not in js, 'the proxy never forwards the Referer of a hotlink rule'
+
+
+def test_media_proxy_port_matches_the_lg_client_shim():
+    import pathlib
+    import re
+    shim = (pathlib.Path(__file__).resolve().parent.parent
+            / 'belet_lg_client' / 'webos-shim.js').read_text(encoding='utf-8')
+    match = re.search(r"var MEDIA_PROXY = 'http://127\.0\.0\.1:(\d+)'", shim)
+    assert match, 'the LG client must know where the proxy listens'
+    assert int(match.group(1)) == lg_time_sync.CLOCK_PROXY_PORT
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='needs node to run the generated service')
+def test_service_media_proxy_serves_posters_and_refuses_foreign_hosts(tmp_path):
+    """The on-TV proxy: ping, image passthrough, redirects, CORS and host allowlist."""
+    import http.server
+    import socketserver
+    import threading
+    import time as _time
+    import urllib.error
+    import urllib.request
+
+    png = bytes.fromhex(
+        '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
+        '0000000a49444154789c6360000002000154a24f5f0000000049454e44ae426082')
+
+    hits = {'count': 0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            hits['count'] += 1
+            if self.path.startswith('/__redirect'):
+                self.send_response(302)
+                self.send_header('Location', '/poster.png')
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/png')
+            self.send_header('Content-Length', str(len(png)))
+            self.end_headers()
+            self.wfile.write(png)
+
+        def log_message(self, *args):
+            pass
+
+    upstream = socketserver.TCPServer(('127.0.0.1', 0), Handler)
+    upstream_port = upstream.server_address[1]
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    script = tmp_path / 'service.js'
+    script.write_text(lg_time_sync.build_clock_service_js('127.0.0.1', 1), encoding='utf-8')
+    proxy_port = _free_port()
+    env = dict(os.environ,
+               NEON_CLOCK_CONF=str(tmp_path / 'none.conf'),
+               NEON_CLOCK_LOG=str(tmp_path / 'service.log'),
+               NEON_CLOCK_PROXY_PORT=str(proxy_port),
+               NEON_CLOCK_PROXY_UPSTREAM='http://127.0.0.1:%d' % upstream_port)
+    proc = subprocess.Popen([shutil.which('node'), str(script)], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    base = 'http://127.0.0.1:%d' % proxy_port
+    try:
+        deadline = _time.time() + 20
+        ping = None
+        while _time.time() < deadline:
+            try:
+                with urllib.request.urlopen(base + '/__ping', timeout=2) as resp:
+                    ping = json.loads(resp.read().decode())
+                break
+            except Exception:
+                _time.sleep(0.2)
+        assert ping and ping['ok'] is True and ping['version'] == lg_time_sync.CLOCK_APP_VERSION
+
+        with urllib.request.urlopen(base + '/__proxy/img.belet.me/posters/film.jpg', timeout=10) as resp:
+            assert resp.read() == png
+            assert resp.headers.get('Content-Type') == 'image/png'
+            assert resp.headers.get('Access-Control-Allow-Origin') == '*'
+
+        with urllib.request.urlopen(base + '/__proxy/img.belet.me/__redirect', timeout=10) as resp:
+            assert resp.read() == png, 'a CDN redirect is followed inside the proxy'
+
+        # a catalogue asks for the same poster again on every re-render
+        first = hits['count']
+        with urllib.request.urlopen(base + '/__proxy/img.belet.me/posters/film.jpg', timeout=10) as resp:
+            assert resp.read() == png
+        assert hits['count'] == first, 'a cached poster is served without another upstream request'
+
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(base + '/__proxy/evil.example.com/x', timeout=10)
+        assert refused.value.code == 403
+    finally:
+        proc.terminate()
+        proc.communicate(timeout=20)
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_lg_client_media_proxy_mock():
+    if shutil.which('node') is None:
+        pytest.skip('Node.js is not available')
+    import pathlib
+    script = pathlib.Path(__file__).resolve().parent / 'belet_lg_media_proxy_mock.js'
+    run = subprocess.run([shutil.which('node'), str(script)], capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert 'belet_lg_media_proxy_mock: ok' in run.stdout
+
+
+def _free_port():
+    import socket
+    sock = socket.socket()
+    try:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+def test_connect_installs_or_refreshes_the_tv_helper(tmp_path, monkeypatch):
+    """A healthy clock still gets the helper when it is missing or outdated."""
+    import time as _time
+
+    api = _api(tmp_path, monkeypatch)
+    api._lg_tv_epoch = lambda: int(_time.time())
+    installs = []
+    api.install_lg_clock_service = lambda: installs.append(1) or {'ok': True, 'output': ''}
+    try:
+        api.lg_clock_service_state = lambda: {'installed': False, 'version': '', 'outdated': False}
+        out = []
+        assert api._lg_auto_time_sync(out) == ''
+        assert installs == [1], 'a TV without the helper gets it on connect'
+        assert any('сервис NEON' in line for line in out)
+
+        api.lg_clock_service_state = lambda: {'installed': True, 'outdated': True, 'version': '1.0.1'}
+        api._lg_auto_time_sync([])
+        assert len(installs) == 2, 'an outdated helper is replaced'
+
+        api.lg_clock_service_state = lambda: {
+            'installed': True, 'outdated': False, 'version': lg_time_sync.CLOCK_APP_VERSION}
+        api._lg_auto_time_sync([])
+        assert len(installs) == 2, 'an up-to-date helper is left alone'
+        assert api._lg_clock_service_installed is True
+    finally:
+        api.client = None
+        api.close()
+
+
+def test_readme_documents_the_poster_proxy():
+    import pathlib
+    readme = (pathlib.Path(__file__).resolve().parent.parent / 'README.md').read_text(encoding='utf-8')
+    assert 'Постеры Belet на LG' in readme
+    assert '127.0.0.1:8899' in readme
+    assert '/__proxy/' in readme
+    assert 'webos-shim.js' in readme

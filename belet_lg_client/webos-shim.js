@@ -216,5 +216,147 @@
     };
   }
 
+  /* ── media proxy (com.neon.clockfix service on the TV) ───────────────── *
+   * Posters are plain <img> requests: they cannot relax a TLS check the way a
+   * Node client can, and they cannot drop the Referer a hotlink rule dislikes.
+   * The NEON clock service also runs a loopback proxy on 127.0.0.1:8899; when it
+   * answers and a real poster loads through it, every Belet picture goes that
+   * way. Without the service nothing changes: images keep loading directly. */
+  var MEDIA_PROXY = 'http://127.0.0.1:8899';
+  var MEDIA_PROXY_HOSTS = /(?:^|\.)(belet\.me|belet\.tm|beletapis\.com)$/i;
+  var MEDIA_PROXY_PROBE = 'https://img.belet.me/avatars/belet_avatars.jpg';
+  var mediaProxyState = { pinged: false, available: false, verified: false, attached: false, attempts: 0 };
+
+  function mediaProxyUrl(url) {
+    var raw = String(url || '').replace(/^\s+|\s+$/g, '');
+    var m = /^https?:\/\/([^\/?#:]+)(?::\d+)?([^\s]*)$/i.exec(raw);
+    var host, path;
+    if (!m) return '';
+    host = m[1].toLowerCase();
+    if (!MEDIA_PROXY_HOSTS.test(host)) return '';
+    path = m[2] || '/';
+    if (path.charAt(0) !== '/') path = '/' + path;
+    if (raw.indexOf(MEDIA_PROXY) === 0) return raw;
+    return MEDIA_PROXY + '/__proxy/' + host + path;
+  }
+
+  function pingMediaProxy(cb) {
+    var xhr, done = false, timer;
+    function finish(ok) {
+      if (done) return;
+      done = true;
+      if (timer) global.clearTimeout(timer);
+      cb(!!ok);
+    }
+    if (typeof global.XMLHttpRequest !== 'function') { finish(false); return; }
+    try {
+      xhr = new global.XMLHttpRequest();
+      xhr.open('GET', MEDIA_PROXY + '/__ping', true);
+      timer = global.setTimeout(function () { finish(false); }, 5000);
+      xhr.onreadystatechange = function () {
+        if (xhr.readyState !== 4) return;
+        finish(xhr.status === 200 && String(xhr.responseText || '').indexOf('"ok":true') !== -1);
+      };
+      xhr.onerror = function () { finish(false); };
+      xhr.send(null);
+    } catch (e) { finish(false); }
+  }
+
+  /* Only switch the whole client over once one real poster arrives through the
+   * proxy; a service that answers but cannot reach the image host must not make
+   * pictures worse than they already are. */
+  function verifyMediaProxy(cb) {
+    var img, done = false, timer;
+    function finish(ok) {
+      if (done) return;
+      done = true;
+      if (timer) global.clearTimeout(timer);
+      cb(!!ok);
+    }
+    if (typeof global.Image !== 'function') { finish(false); return; }
+    try {
+      img = new global.Image();
+      img.onload = function () { finish(img.width > 0 || img.height > 0 || true); };
+      img.onerror = function () { finish(false); };
+      timer = global.setTimeout(function () { finish(false); }, 7000);
+      img.src = mediaProxyUrl(MEDIA_PROXY_PROBE);
+    } catch (e) { finish(false); }
+  }
+
+  function proxyImagesNow() {
+    var imgs, i, src, proxied;
+    if (!doc || !doc.getElementsByTagName) return;
+    try { imgs = doc.getElementsByTagName('img'); } catch (e) { return; }
+    for (i = 0; i < imgs.length; i += 1) {
+      src = imgs[i].getAttribute ? imgs[i].getAttribute('src') : imgs[i].src;
+      if (!src || String(src).indexOf(MEDIA_PROXY) === 0) continue;
+      proxied = mediaProxyUrl(src);
+      if (proxied) {
+        try { imgs[i].src = proxied; } catch (e2) {}
+      }
+    }
+  }
+
+  function attachMediaProxy() {
+    var Belet = global.Belet;
+    mediaProxyState.attached = true;
+    if (Belet && typeof Belet.setMediaProxy === 'function') {
+      try { Belet.setMediaProxy(MEDIA_PROXY); } catch (e) {}
+    }
+    proxyImagesNow();
+    global.setTimeout(proxyImagesNow, 3000);
+    global.setTimeout(proxyImagesNow, 10000);
+  }
+
+  function retryAttachMediaProxy() {
+    if (!mediaProxyState.available || !mediaProxyState.verified) return;
+    mediaProxyState.attempts += 1;
+    if (global.Belet && typeof global.Belet.setMediaProxy === 'function') {
+      attachMediaProxy();
+      return;
+    }
+    if (mediaProxyState.attempts < 40) global.setTimeout(retryAttachMediaProxy, 250);
+  }
+
+  function startMediaProxy() {
+    pingMediaProxy(function (ok) {
+      mediaProxyState.pinged = true;
+      mediaProxyState.available = ok;
+      if (!ok) return;
+      verifyMediaProxy(function (verified) {
+        mediaProxyState.verified = verified;
+        if (verified) retryAttachMediaProxy();
+      });
+    });
+  }
+
+  /* A picture that failed on its own still gets one more chance through the proxy
+   * (it was broken anyway), so posters recover even before the probe finishes.
+   * The listener runs in the bubble phase, i.e. after app.js has booked its own
+   * retry: that timer is cancelled here so the two ladders do not fight. */
+  try {
+    if (doc && doc.addEventListener) {
+      doc.addEventListener('error', function (event) {
+        var img = event && event.target;
+        var src, proxied, tries;
+        if (!img || img.tagName !== 'IMG' || !mediaProxyState.available) return;
+        src = img.getAttribute ? img.getAttribute('src') : img.src;
+        if (!src || String(src).indexOf(MEDIA_PROXY) === 0) return;
+        proxied = mediaProxyUrl(src);
+        if (!proxied) return;
+        tries = (img._neonProxyTries || 0) + 1;
+        if (tries > 2) return;
+        img._neonProxyTries = tries;
+        if (img._beletRetryTimer) {
+          try { global.clearTimeout(img._beletRetryTimer); } catch (e1) {}
+          img._beletRetryTimer = null;
+        }
+        try { img.src = proxied; } catch (e2) {}
+      }, false);
+    }
+  } catch (e) {}
+
+  try { startMediaProxy(); } catch (e) {}
+
   global.__NEON_TV_PLATFORM__ = 'webos';
 }(this));
