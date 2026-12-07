@@ -22,8 +22,17 @@ function makeNode(className) {
 }
 
 const listeners = {};
+const bodyChildren = [];
 const document = {
   activeElement: null,
+  body: {
+    appendChild(node) { bodyChildren.push(node); },
+    removeChild(node) {
+      const index = bodyChildren.indexOf(node);
+      if (index >= 0) bodyChildren.splice(index, 1);
+    }
+  },
+  createElement(tag) { return { tagName: String(tag).toUpperCase(), style: {}, textContent: '' }; },
   addEventListener(type, handler) { (listeners[type] = listeners[type] || []).push(handler); }
 };
 const calls = { platformBack: 0 };
@@ -59,7 +68,20 @@ calls.platformBack = 0;
 /* the shim must not fake Tizen-only player APIs */
 assert.strictEqual(sandbox.webapis.avplay, undefined, 'no avplay on webOS: the hls.js/<video> chain is used');
 
-assert.strictEqual((listeners.keydown || []).length, 0, 'only the shared client handles Back');
+/* The only key hook is the poster diagnostics panel: Back must stay with app.js. */
+const keydownListeners = listeners.keydown || [];
+assert.strictEqual(keydownListeners.length, 1, 'the shim adds a single key listener');
+keydownListeners[0]({ keyCode: 461 });
+assert.strictEqual(calls.platformBack, 0, 'only the shared client handles Back');
+
+keydownListeners[0]({ keyCode: 48 });
+assert.strictEqual(bodyChildren.length, 1, 'key 0 opens the poster diagnostics panel');
+const panel = bodyChildren[0];
+assert.ok(panel.textContent.indexOf('NEON diag') === 0, 'the panel starts with a title');
+assert.ok(panel.textContent.indexOf('proxy ping=') !== -1, 'the panel reports the media proxy state');
+assert.ok(panel.textContent.indexOf('imgs=0') !== -1, 'the panel counts the images it can see');
+keydownListeners[0]({ keyCode: 457 });
+assert.strictEqual(bodyChildren.length, 0, 'Info closes the panel again');
 
 /* Magic Remote hover moves the DOM focus to the nearest focusable element */
 const card = makeNode('card focusable');

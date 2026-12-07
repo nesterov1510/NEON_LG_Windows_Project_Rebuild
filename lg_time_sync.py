@@ -485,7 +485,7 @@ class TimeSourceServer:
 
 CLOCK_APP_ID = 'com.neon.clockfix'
 CLOCK_SERVICE_ID = CLOCK_APP_ID + '.boot'
-CLOCK_APP_VERSION = '1.2.0'
+CLOCK_APP_VERSION = '1.3.0'
 CLOCK_CONF_PATH = '/media/developer/temp/neon_clock.conf'
 CLOCK_LOG_TMP = '/tmp/neon_boot.log'
 CLOCK_LOG_MEDIA = '/media/developer/temp/neon_boot.log'
@@ -545,6 +545,8 @@ var https = require('https');
 var CONF = process.env.NEON_CLOCK_CONF || "%CONF%";
 var BAKED = "%BAKED%";
 var LOGS = [process.env.NEON_CLOCK_LOG || "%LOGTMP%", "%LOGMEDIA%"];
+var DIAG_LOGS = [process.env.NEON_CLOCK_DIAG || "/media/developer/temp/neon_diag.log",
+  "/tmp/neon_diag.log"];
 var SETTIME = "luna://com.webos.service.systemservice/clock/setTime";
 var RESYNC_MS = %RESYNC% * 1000;
 var PORT = %PORT%;
@@ -643,7 +645,8 @@ function setClock(utc, cb) {
  * loopback server fetches https itself (certificate check relaxed, no Referer) so
  * the client can load every picture through
  *   http://127.0.0.1:PORT/__proxy/<host>/<path>
- * It listens on 127.0.0.1 only, so nothing outside the TV can use it.
+ * It listens on 127.0.0.1 only, so nothing outside the TV can use it. The client
+ * posts a poster report to POST /__diag, which lands in neon_diag.log.
  */
 var PROXY_PORT = parseInt(process.env.NEON_CLOCK_PROXY_PORT || "%PROXYPORT%", 10) || %PROXYPORT%;
 var PROXY_ALLOW = /(?:^|\.)(?:belet\.me|belet\.tm|beletapis\.com)$/i;
@@ -874,6 +877,28 @@ function startProxy() {
   var server = http.createServer(function (req, res) {
     var path = String(req.url || "/");
     var match, host, tail, body;
+    if (path.indexOf("/__diag") === 0) {
+      var chunks = [];
+      var size = 0;
+      req.on("data", function (chunk) {
+        size += chunk.length;
+        if (size <= 16384) chunks.push(chunk);
+      });
+      req.on("end", function () {
+        var nl = String.fromCharCode(10);
+        var text = "----- " + new Date().toISOString() + " -----" + nl + Buffer.concat(chunks).toString("utf8") + nl;
+        for (var i = 0; i < DIAG_LOGS.length; i++) {
+          try { fs.appendFileSync(DIAG_LOGS[i], text); } catch (e) { }
+        }
+        body = JSON.stringify({ ok: true });
+        res.writeHead(200, proxyHeaders({
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(body)
+        }));
+        res.end(body);
+      });
+      return;
+    }
     if (req.method === "OPTIONS") {
       res.writeHead(204, proxyHeaders(null));
       res.end();

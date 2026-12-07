@@ -216,6 +216,98 @@
     };
   }
 
+  /* ── poster diagnostics (key 0 or Info) ──────────────────────────────── *
+   * Some sets show posters on the detail page but not in the rows. This panel
+   * lists what the client really holds for every <img> — raw candidate, resolved
+   * URL, brand fallback, natural size — and posts the same text to the NEON
+   * service (POST /__diag → /media/developer/temp/neon_diag.log on the TV).
+   * One photo of the panel, or that log, explains the failure without guessing. */
+  var DIAG_BUILD = '0.6.11';
+  var diagPanel = null;
+
+  function diagShort(value, limit) {
+    var s = String(value || '');
+    var max = limit || 78;
+    if (s.length <= max) return s;
+    return s.slice(0, max - 20) + '…' + s.slice(s.length - 19);
+  }
+
+  function diagText() {
+    var lines = [];
+    var imgs = [];
+    var i, img, raw, src, flags;
+    var fallback = 0;
+    var withRaw = 0;
+    var proxied = '';
+    try { imgs = doc && doc.getElementsByTagName ? doc.getElementsByTagName('img') : []; } catch (e) { imgs = []; }
+    for (i = 0; i < imgs.length; i += 1) {
+      img = imgs[i];
+      if (img && img._beletBrandFallback) fallback += 1;
+      if (img && img._beletRawSource) withRaw += 1;
+    }
+    try { proxied = (global.Belet && global.Belet.mediaProxy && global.Belet.mediaProxy()) || ''; } catch (e) {}
+    lines.push('NEON diag · client ' + DIAG_BUILD + ' · ' + modelValue());
+    lines.push('proxy ping=' + (mediaProxyState.pinged ? 1 : 0) +
+      ' ok=' + (mediaProxyState.available ? 1 : 0) +
+      ' verified=' + (mediaProxyState.verified ? 1 : 0) +
+      ' media=' + (proxied || '—'));
+    lines.push('imgs=' + imgs.length + ' withRaw=' + withRaw + ' brandFallback=' + fallback);
+    for (i = 0; i < imgs.length && i < 10; i += 1) {
+      img = imgs[i];
+      if (!img) continue;
+      raw = img._beletRawSource || (img._beletRawCandidates && img._beletRawCandidates[0]) || '';
+      src = img.getAttribute ? img.getAttribute('src') : img.src;
+      flags = (img._beletBrandFallback ? 'FB ' : '') +
+        (img._neonProxyTries ? 'px' + img._neonProxyTries + ' ' : '') +
+        'nw=' + (img.naturalWidth || 0);
+      lines.push((i + 1) + '. ' + flags + ' src=' + diagShort(src, 60));
+      if (raw && raw !== src) lines.push('    raw=' + diagShort(raw, 70));
+    }
+    return lines.join(String.fromCharCode(10));
+  }
+
+  function diagPost(text) {
+    var xhr;
+    if (typeof global.XMLHttpRequest !== 'function') return;
+    try {
+      xhr = new global.XMLHttpRequest();
+      xhr.open('POST', MEDIA_PROXY + '/__diag', true);
+      xhr.send(text);
+    } catch (e) {}
+  }
+
+  function diagToggle() {
+    var text;
+    if (!doc || !doc.createElement || !doc.body) return;
+    if (diagPanel) {
+      try { doc.body.removeChild(diagPanel); } catch (e) {}
+      diagPanel = null;
+      return;
+    }
+    text = diagText();
+    diagPost(text);
+    try {
+      diagPanel = doc.createElement('div');
+      diagPanel.style.cssText = 'position:fixed;left:30px;right:30px;top:30px;bottom:30px;' +
+        'z-index:2147483647;background:rgba(4,10,8,0.96);color:#9cffc0;padding:24px;' +
+        'font:20px/1.35 monospace;white-space:pre-wrap;overflow:auto;border:2px solid #2b7a55;' +
+        'border-radius:12px';
+      diagPanel.textContent = text;
+      doc.body.appendChild(diagPanel);
+    } catch (e) { diagPanel = null; }
+  }
+
+  try {
+    if (doc && doc.addEventListener) {
+      doc.addEventListener('keydown', function (event) {
+        var active = doc.activeElement;
+        var tag = active && active.tagName ? String(active.tagName).toUpperCase() : '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+        if (event && (event.keyCode === 48 || event.keyCode === 457)) diagToggle();
+      }, false);
+    }
+  } catch (e) {}
+
   /* ── media proxy (com.neon.clockfix service on the TV) ───────────────── *
    * Posters are plain <img> requests: they cannot relax a TLS check the way a
    * Node client can, and they cannot drop the Referer a hotlink rule dislikes.

@@ -899,3 +899,49 @@ def test_readme_documents_the_poster_proxy():
     assert '127.0.0.1:8899' in readme
     assert '/__proxy/' in readme
     assert 'webos-shim.js' in readme
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='needs node to run the generated service')
+def test_service_accepts_the_client_poster_report(tmp_path):
+    """POST /__diag lands in neon_diag.log, so a failing TV can be read from the PC."""
+    import time as _time
+    import urllib.request
+
+    script = tmp_path / 'service.js'
+    script.write_text(lg_time_sync.build_clock_service_js('127.0.0.1', 1), encoding='utf-8')
+    diag_path = tmp_path / 'neon_diag.log'
+    proxy_port = _free_port()
+    env = dict(os.environ,
+               NEON_CLOCK_CONF=str(tmp_path / 'none.conf'),
+               NEON_CLOCK_LOG=str(tmp_path / 'service.log'),
+               NEON_CLOCK_DIAG=str(diag_path),
+               NEON_CLOCK_PROXY_PORT=str(proxy_port),
+               NEON_CLOCK_PROXY_UPSTREAM='http://127.0.0.1:9')
+    proc = subprocess.Popen([shutil.which('node'), str(script)], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    base = 'http://127.0.0.1:%d' % proxy_port
+    try:
+        deadline = _time.time() + 20
+        ready = False
+        while _time.time() < deadline:
+            try:
+                with urllib.request.urlopen(base + '/__ping', timeout=2) as resp:
+                    ready = json.loads(resp.read().decode())['ok']
+                break
+            except Exception:
+                _time.sleep(0.2)
+        assert ready
+        report = 'NEON diag · client 0.6.11\nimgs=24 withRaw=24 brandFallback=24'
+        request = urllib.request.Request(base + '/__diag', data=report.encode('utf-8'), method='POST')
+        with urllib.request.urlopen(request, timeout=10) as resp:
+            assert json.loads(resp.read().decode())['ok'] is True
+        for _ in range(50):
+            if diag_path.exists() and 'brandFallback=24' in diag_path.read_text(encoding='utf-8'):
+                break
+            _time.sleep(0.1)
+        text = diag_path.read_text(encoding='utf-8')
+        assert 'NEON diag · client 0.6.11' in text
+        assert 'brandFallback=24' in text
+    finally:
+        proc.terminate()
+        proc.communicate(timeout=20)
