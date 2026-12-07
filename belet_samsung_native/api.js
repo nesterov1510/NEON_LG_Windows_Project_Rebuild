@@ -40,20 +40,33 @@
   var generation = 0;
   var qrAuthHost = HOSTS.auth;
   var clockProxyBase = '';
+  // Media-only bridge: lets a TV fetch posters through its local proxy even when the
+  // API keeps talking to Belet directly (direct/TLS mode). Images cannot carry custom
+  // headers, so the local bridge is the only way to survive a rejected certificate or
+  // a hotlink rule on the image host.
+  var mediaProxyBase = '';
 
   function setClockProxy(baseUrl) {
     clockProxyBase = baseUrl ? String(baseUrl).replace(/\/+$/, '') : '';
   }
 
-  function proxyUrl(targetUrl) {
+  function setMediaProxy(baseUrl) {
+    mediaProxyBase = baseUrl ? String(baseUrl).replace(/\/+$/, '') : '';
+  }
+
+  function mediaProxy() {
+    return mediaProxyBase;
+  }
+
+  function proxyTarget(base, targetUrl) {
     var s;
     var match;
     var host;
     var rest;
-    if (!clockProxyBase || typeof targetUrl !== 'string') return targetUrl;
+    if (!base || typeof targetUrl !== 'string') return targetUrl;
     s = targetUrl.replace(/^\s+|\s+$/g, '').replace(/ /g, '%20');
     if (!s) return targetUrl;
-    if (s.indexOf(clockProxyBase + '/__proxy/') === 0) return s;
+    if (s.indexOf(base + '/__proxy/') === 0) return s;
     if (s.indexOf('//') === 0) s = 'https:' + s;
     match = /^https:\/\/([^\/:?#]+)(?::443)?(.*)$/i.exec(s);
     if (!match) {
@@ -62,12 +75,21 @@
       host = match[1].toLowerCase();
       if (!/(?:^|\.)(belet\.me|belet\.tm|beletapis\.com)$/i.test(host)) return s;
       rest = match[2] || '';
-      return clockProxyBase + '/__proxy/' + host +
+      return base + '/__proxy/' + host +
         (rest && rest.charAt(0) === '/' ? rest : '/' + rest);
     }
     rest = match[2] || '';
-    return clockProxyBase + '/__proxy/' + match[1].toLowerCase() +
+    return base + '/__proxy/' + match[1].toLowerCase() +
       (rest && rest.charAt(0) === '/' ? rest : '/' + rest);
+  }
+
+  function proxyUrl(targetUrl) {
+    return proxyTarget(clockProxyBase, targetUrl);
+  }
+
+  // Image/media URLs: prefer the media-only bridge, then the full clock proxy.
+  function mediaUrl(targetUrl) {
+    return proxyTarget(mediaProxyBase || clockProxyBase, targetUrl);
   }
 
   function randomHex(bytes) {
@@ -1107,6 +1129,9 @@
     healthCheck: healthCheck,
     setClockProxy: setClockProxy,
     clockProxy: function () { return clockProxyBase; },
+    setMediaProxy: setMediaProxy,
+    mediaProxy: mediaProxy,
+    mediaUrl: mediaUrl,
     proxyUrl: proxyUrl,
     listFrom: listFrom,
     sourcesFrom: sourcesFrom,

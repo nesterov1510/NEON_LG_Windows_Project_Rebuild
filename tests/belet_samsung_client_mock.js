@@ -2304,5 +2304,140 @@ assert.strictEqual(ids.rows.querySelectorAll('.card').length, 1);
     'hero falls back to horizontal_without_name candidate when horizontal_with_name fails');
 })();
 
+/* 27. "No bypass" install keeps APIs on direct HTTPS but pulls posters through the TV-local proxy */
+(() => {
+  const RealDate = Date;
+  const now2026 = RealDate.UTC(2026, 10, 23, 21, 20, 0);
+  function Fake2026(arg) {
+    if (!(this instanceof Fake2026)) return new RealDate(now2026).toString();
+    return new RealDate(arg === undefined ? now2026 : arg);
+  }
+  Fake2026.now = () => now2026;
+  Fake2026.UTC = RealDate.UTC;
+  Fake2026.parse = RealDate.parse;
+
+  buildDom();
+  const offMeta = document.createElement('meta');
+  offMeta.setAttribute('name', 'neon-bypass-mode');
+  offMeta.setAttribute('content', 'off');
+  document.body.appendChild(offMeta);
+  store.neon_belet_samsung_session_v2 = JSON.stringify({
+    token: 'tok-27', refresh: 'ref-27', phone: '+99361000027', fingerprint: 'fp-27'
+  });
+  timers.length = 0;
+  calls.length = 0;
+
+  let svcLaunches27 = 0;
+  const s27 = Object.assign({}, sandbox, {
+    document,
+    Date: Fake2026,
+    tizen: {
+      systeminfo: { getCapability: () => '10.0' },
+      ApplicationControl: function (op) { this.operation = op; },
+      application: {
+        launchAppControl: (c, id, ok) => { svcLaunches27 += 1; if (ok) ok(); },
+        getCurrentApplication: () => ({ appInfo: { id: 'BeletFilm1.BeletClient' } })
+      }
+    }
+  });
+  s27.window = s27;
+  s27.global = s27;
+  s27.self = s27;
+  vm.createContext(s27);
+
+  route('https://beletapis.com/api/v1/users/device', 200, { msg: 'ok' });
+  route('https://homepage.belet.me/api/v2/home_page', 200, {
+    status: 'ok',
+    result: [{
+      id: 1, title: 'Без обхода', source: 'top', items: [
+        { id: 604, type_id: 1, name: 'Media Proxy Film 604',
+          images: { vertical: { medium: { url: 'https://img.belet.me/604.webp' } } } }
+      ]
+    }]
+  });
+  route('https://homepage.belet.me/api/v2/home_page', 200, { status: 'ok', result: [] });
+
+  vm.runInContext(fs.readFileSync(path.join(srcDir, 'api.js'), 'utf8'), s27, { filename: 'api.js' });
+  vm.runInContext(fs.readFileSync(path.join(srcDir, 'app.js'), 'utf8'), s27, { filename: 'app.js' });
+  runTimers();
+
+  const card604 = ids.rows.querySelector('.card');
+  const poster604 = card604 && card604.querySelector('img');
+  assert(poster604, 'no-bypass poster img created');
+  assert.strictEqual(poster604.src, 'https://img.belet.me/604.webp', 'no-bypass poster starts on direct HTTPS');
+  assert.strictEqual(svcLaunches27, 0, 'no-bypass boot does not start the clock proxy');
+
+  // The image host rejects the poster -> only the media bridge is activated, APIs stay direct.
+  route('http://127.0.0.1:18767/__ping', 200, {
+    ok: true, mode: 'clock-proxy', port: 18767, sslClockYear: 2026, serverTimeMs: now2026
+  });
+  poster604.dispatch('error');
+  runTimers();
+
+  assert(svcLaunches27 >= 1, 'broken poster launches the TV-local proxy service');
+  assert.strictEqual(s27.Belet.mediaProxy(), 'http://127.0.0.1:18767', 'posters switch to the media proxy');
+  assert.strictEqual(s27.Belet.clockProxy(), '', 'API transport is left on direct HTTPS');
+  assert.strictEqual(poster604.src, 'http://127.0.0.1:18767/__proxy/img.belet.me/604.webp',
+    'poster is re-fetched through the TV proxy');
+  assert(!calls.some(c => c.url.indexOf(':18767/__proxy/') >= 0),
+    'media proxy is used for images only, never for API calls');
+})();
+
+/* 28. Poster scheme fallback: https image rejected -> same picture over http -> brand logo */
+(() => {
+  const RealDate = Date;
+  const now2026 = RealDate.UTC(2026, 10, 23, 21, 25, 0);
+  function Fake2026(arg) {
+    if (!(this instanceof Fake2026)) return new RealDate(now2026).toString();
+    return new RealDate(arg === undefined ? now2026 : arg);
+  }
+  Fake2026.now = () => now2026;
+  Fake2026.UTC = RealDate.UTC;
+  Fake2026.parse = RealDate.parse;
+
+  buildDom();
+  store.neon_belet_samsung_session_v2 = JSON.stringify({
+    token: 'tok-28', refresh: 'ref-28', phone: '+99361000028', fingerprint: 'fp-28'
+  });
+  timers.length = 0;
+  calls.length = 0;
+
+  const s28 = Object.assign({}, sandbox, { document, Date: Fake2026 });
+  s28.window = s28;
+  s28.global = s28;
+  s28.self = s28;
+  vm.createContext(s28);
+
+  route('https://beletapis.com/api/v1/users/device', 200, { msg: 'ok' });
+  route('https://homepage.belet.me/api/v2/home_page', 200, {
+    status: 'ok',
+    result: [{
+      id: 1, title: 'Схемы', source: 'top', items: [
+        { id: 605, type_id: 1, name: 'Scheme Film 605',
+          images: { vertical: { medium: { url: 'https://img.belet.me/605.webp' } } } }
+      ]
+    }]
+  });
+  route('https://homepage.belet.me/api/v2/home_page', 200, { status: 'ok', result: [] });
+
+  vm.runInContext(fs.readFileSync(path.join(srcDir, 'api.js'), 'utf8'), s28, { filename: 'api.js' });
+  vm.runInContext(fs.readFileSync(path.join(srcDir, 'app.js'), 'utf8'), s28, { filename: 'app.js' });
+  runTimers();
+
+  const card605 = ids.rows.querySelector('.card');
+  const poster605 = card605 && card605.querySelector('img');
+  assert.strictEqual(poster605.src, 'https://img.belet.me/605.webp', 'poster starts on https');
+
+  poster605.dispatch('error');
+  runTimers();
+  assert.strictEqual(poster605.src, 'http://img.belet.me/605.webp',
+    'rejected https poster is retried over plain http without any proxy');
+
+  poster605.dispatch('error');
+  assert(poster605.classList.contains('brand-fallback'),
+    'brand logo only after both schemes fail');
+  assert.strictEqual(poster605.src, 'belet-logo.png');
+})();
+
 assert.strictEqual(routes.length, 0, 'all queued responses were consumed: ' + JSON.stringify(routes.map(r => r.match)));
 console.log('belet_samsung_client_mock: ok');
