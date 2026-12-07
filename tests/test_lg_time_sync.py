@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import urllib.request
 from unittest import mock
@@ -12,6 +13,10 @@ import lg_time_sync
 from core import Api
 
 PC_EPOCH = 1767225600  # 2026-01-01T00:00:00Z
+
+# The generated watchdogs are POSIX shell scripts; Windows CI has no `sh`.
+SH_BIN = shutil.which('sh')
+posix_sh = pytest.mark.skipif(SH_BIN is None, reason='POSIX sh is required to run the TV scripts')
 
 
 def test_pc_time_payload_and_epoch_parsing():
@@ -55,14 +60,17 @@ def test_settime_js_speaks_palmbus_and_reports_a_verdict():
     assert 'pmloglib' in js  # the prisoner shell lacks the native logger
     assert 'NEON_TIME_OK' in js and 'NEON_TIME_DENIED' in js
     assert 'params.source' in js
-    node_bin = subprocess.run(['sh', '-c', 'command -v node'], capture_output=True, text=True).stdout.strip()
+    node_bin = shutil.which('node')
     if node_bin:
-        path = '/tmp/neon_settime_check.js'
-        with open(path, 'w', encoding='utf-8') as fh:
-            fh.write(js)
-        check = subprocess.run([node_bin, '--check', path], capture_output=True, text=True)
-        os.unlink(path)
-        assert check.returncode == 0, check.stderr
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix='.js')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                fh.write(js)
+            check = subprocess.run([node_bin, '--check', path], capture_output=True, text=True)
+            assert check.returncode == 0, check.stderr
+        finally:
+            os.unlink(path)
 
 
 @pytest.fixture()
@@ -90,6 +98,7 @@ def fake_palmbus(tmp_path):
     return str(tmp_path)
 
 
+@posix_sh
 def test_watchdog_script_survives_luna_and_restores_stamp(tmp_path, fake_palmbus):
     """The on-TV script sets the clock through palmbus and keeps the stamp locally."""
     script = lg_time_sync.build_watchdog_script('127.0.0.1', 18772, str(tmp_path), interval=30)
@@ -105,10 +114,10 @@ def test_watchdog_script_survives_luna_and_restores_stamp(tmp_path, fake_palmbus
     (tmp_path / lg_time_sync.SETTIME_JS_NAME).write_text(lg_time_sync.build_settime_js(), encoding='utf-8')
     env = dict(os.environ, NODE_PATH=fake_palmbus)
 
-    check = subprocess.run(['sh', '-n', str(script_path)], capture_output=True, text=True)
+    check = subprocess.run([SH_BIN, '-n', str(script_path)], capture_output=True, text=True)
     assert check.returncode == 0, check.stderr
 
-    set_run = subprocess.run(['sh', str(script_path), 'set', str(PC_EPOCH)],
+    set_run = subprocess.run([SH_BIN, str(script_path), 'set', str(PC_EPOCH)],
                              capture_output=True, text=True, env=env, timeout=60)
     assert set_run.returncode == 0, set_run.stdout + set_run.stderr
     assert 'NEON_TIME_OK' in set_run.stdout
@@ -118,7 +127,7 @@ def test_watchdog_script_survives_luna_and_restores_stamp(tmp_path, fake_palmbus
     server = lg_time_sync.TimeSourceServer(host='127.0.0.1', port=18772, clock=lambda: PC_EPOCH + 600)
     server.start()
     try:
-        once_run = subprocess.run(['sh', str(script_path), 'once'], capture_output=True, text=True,
+        once_run = subprocess.run([SH_BIN, str(script_path), 'once'], capture_output=True, text=True,
                                   env=env, timeout=60)
     finally:
         server.stop()
@@ -126,6 +135,7 @@ def test_watchdog_script_survives_luna_and_restores_stamp(tmp_path, fake_palmbus
     assert (tmp_path / lg_time_sync.STAMP_NAME).read_text().strip() == str(PC_EPOCH + 600)
 
 
+@posix_sh
 def test_watchdog_script_falls_back_when_palmbus_is_missing(tmp_path):
     """Without the palmbus module the script must not abort before the date fallback."""
     script = lg_time_sync.build_watchdog_script('127.0.0.1', 18772, str(tmp_path))
@@ -133,7 +143,7 @@ def test_watchdog_script_falls_back_when_palmbus_is_missing(tmp_path):
     script_path.write_text(script, encoding='utf-8')
     (tmp_path / lg_time_sync.SETTIME_JS_NAME).write_text(lg_time_sync.build_settime_js(), encoding='utf-8')
     env = dict(os.environ, NODE_PATH=str(tmp_path / 'empty'))
-    run = subprocess.run(['sh', str(script_path), 'set', str(PC_EPOCH)],
+    run = subprocess.run([SH_BIN, str(script_path), 'set', str(PC_EPOCH)],
                          capture_output=True, text=True, env=env, timeout=60)
     # Non-root here, so the date fallback fails too — but the script reports the luna
     # refusal instead of dying, and never claims success.
