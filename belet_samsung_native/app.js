@@ -551,6 +551,14 @@
     keepForMedia: false,
     lastMediaProbe: 0
   };
+  // Media-only bridge state: images may go through the TV-local proxy while the API
+  // keeps using direct HTTPS (the "no bypass" install on TVs with a sane clock).
+  var mediaProxyState = {
+    probing: false,
+    base: '',
+    diag: 'не требуется',
+    lastProbe: 0
+  };
 
   function canProbeAnyClockBridge() {
     return hasTizenServiceApi();
@@ -712,11 +720,12 @@
     } catch (e) { clockProxyState.launchDiag = 'launch_exc'; }
   }
 
-  function launchClockProxyService(forceRetry) {
-    if (!shouldUseBypass() || !hasTizenServiceApi()) return;
+  function launchClockProxyService(forceRetry, mediaOnly) {
+    if (!hasTizenServiceApi()) return;
+    if (!mediaOnly && !shouldUseBypass()) return;
     if (clockProxyState.launched && !forceRetry) return;
     clockProxyState.launched = true;
-    clockProxyState.diag = 'запуск локального прокси…';
+    if (!mediaOnly) clockProxyState.diag = 'запуск локального прокси…';
     probeTvIp();
     withWrtService(function () {
       var WrtSvc = window.__neonWrtService;
@@ -834,12 +843,57 @@
     tryNext();
   }
 
+  function isBeletMediaUrl(rawUrl) {
+    return /^https?:\/\/(?:[^\/]+\.)?(?:belet\.me|belet\.tm|beletapis\.com)(?:\/|:|$)/i.test(String(rawUrl || ''));
+  }
+
+  // Images are plain <img> requests: they cannot carry the headers a CDN may demand and
+  // they cannot fall back to another scheme on their own. Launch the TV-local proxy for
+  // media only, so posters survive a rejected image-host certificate even in the
+  // "no clock bypass" install where every API call stays direct.
+  function ensureMediaProxy() {
+    var now = Date.now();
+    var candidates;
+    var index = 0;
+    if (!window.Belet || !Belet.setMediaProxy) return;
+    if (Belet.mediaProxy && Belet.mediaProxy()) return;
+    if (mediaProxyState.probing) return;
+    if (mediaProxyState.lastProbe && now - mediaProxyState.lastProbe < 6000) return;
+    mediaProxyState.lastProbe = now;
+    if (!hasTizenServiceApi()) return;
+    mediaProxyState.probing = true;
+    mediaProxyState.diag = 'подключение…';
+    launchClockProxyService(true, true);
+    candidates = getClockProxyCandidates({});
+    function next() {
+      var candidate;
+      if (index >= candidates.length) {
+        mediaProxyState.probing = false;
+        mediaProxyState.diag = 'локальный прокси не отвечает';
+        return;
+      }
+      candidate = candidates[index];
+      index += 1;
+      pingClockProxyCandidate(candidate, function (ok) {
+        if (!ok) return next();
+        mediaProxyState.probing = false;
+        mediaProxyState.base = candidate;
+        mediaProxyState.diag = 'только картинки (' + candidate + ')';
+        Belet.setMediaProxy(candidate);
+        refreshVisibleImages();
+      });
+    }
+    next();
+  }
+
   function triggerImageProxyFallback(failedUrl) {
     var now;
-    if (isBypassModeDisabled() || isClockBypassed() || !canProbeAnyClockBridge()) return;
-    if (failedUrl && !/^https:\/\/(?:[^\/]+\.)?(?:belet\.me|belet\.tm|beletapis\.com)(?:\/|:|$)/i.test(failedUrl)) {
+    if (failedUrl && !isBeletMediaUrl(failedUrl)) return;
+    if (isBypassModeDisabled()) {
+      ensureMediaProxy();
       return;
     }
+    if (isClockBypassed() || !canProbeAnyClockBridge()) return;
     now = Date.now();
     clockProxyState.keepForMedia = true;
     if (clockProxyState.probing || (clockProxyState.lastMediaProbe && now - clockProxyState.lastMediaProbe < 4000)) {
@@ -1439,10 +1493,113 @@
   function imageUrl(value) {
     var resolved = normalizeRawImageUrl(value);
     if (!resolved) return null;
-    if (window.Belet && Belet.proxyUrl && /^https?:/i.test(resolved)) {
-      return Belet.proxyUrl(resolved);
+    if (window.Belet && /^https?:/i.test(resolved)) {
+      if (Belet.mediaUrl) return Belet.mediaUrl(resolved);
+      if (Belet.proxyUrl) return Belet.proxyUrl(resolved);
     }
     return resolved;
+  }
+
+  var MEDIA_HOST_RE = /(?:^|\.)(belet\.me|belet\.tm|beletapis\.com)$/i;
+  var IMAGE_PROBE_URL = 'https://img.belet.me/avatars/belet_avatars.jpg';
+  var posterStats = { loaded: 0, failed: 0, recovered: 0, lastHost: '' };
+
+  function pageProtocol() {
+    try {
+      return String((doc && doc.location && doc.location.protocol) || '').toLowerCase();
+    } catch (e) { return ''; }
+  }
+
+  /* Same picture over the opposite scheme. An https poster whose certificate the TV
+   * rejects (or whose host demands a browser-only header we cannot send from <img>)
+   * usually still loads over plain http, and the app itself is not an https origin. */
+  function alternateSchemeUrl(url) {
+    var m;
+    var host;
+    var s = typeof url === 'string' ? url : '';
+    if (!s) return '';
+    if (pageProtocol() === 'https:') return '';
+    m = /^(https?):\/\/([^\/:?#]+)(:\d+)?(\/.*)?$/i.exec(s);
+    if (!m) return '';
+    host = m[2].toLowerCase();
+    if (!MEDIA_HOST_RE.test(host)) return '';
+    return (m[1].toLowerCase() === 'https' ? 'http' : 'https') + '://' + host + (m[3] || '') + (m[4] || '/');
+  }
+
+  /* Ordered list of URLs tried for one poster: every API candidate first, each with a
+   * scheme-flipped twin, so a single broken transport does not hide the picture. */
+  function buildAttemptList(rawCandidates) {
+    var out = [];
+    var seen = {};
+    var i;
+    var base;
+    var alt;
+    for (i = 0; i < rawCandidates.length; i += 1) {
+      base = imageUrl(rawCandidates[i]);
+      if (!base) continue;
+      if (!seen[base]) {
+        seen[base] = true;
+        out.push(base);
+      }
+      alt = alternateSchemeUrl(base);
+      if (alt && !seen[alt]) {
+        seen[alt] = true;
+        out.push(alt);
+      }
+    }
+    return out;
+  }
+
+  function hostOfUrl(url) {
+    var m = /^https?:\/\/([^\/:?#]+)/i.exec(String(url || ''));
+    return m ? m[1].toLowerCase() : '';
+  }
+
+  function probeImageUrl(url, callback) {
+    var img;
+    var done = false;
+    var timer = null;
+    function finish(ok) {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      if (img) {
+        img.onload = null;
+        img.onerror = null;
+      }
+      callback(ok);
+    }
+    try {
+      img = doc.createElement('img');
+      img.onload = function () { finish(true); };
+      img.onerror = function () { finish(false); };
+      timer = setTimeout(function () { finish(false); }, 5000);
+      img.src = url;
+    } catch (e) {
+      finish(false);
+    }
+  }
+
+  /* About screen: does this TV load posters straight from the image host, only over
+   * plain http, or not at all (in that case only the local/LAN proxy can help)? */
+  function probeImageHost(callback) {
+    var httpUrl;
+    probeImageUrl(IMAGE_PROBE_URL, function (httpsOk) {
+      if (httpsOk) {
+        callback({ text: 'доступны напрямую', cls: 'ok' });
+        return;
+      }
+      httpUrl = alternateSchemeUrl(IMAGE_PROBE_URL);
+      if (!httpUrl) {
+        callback({ text: 'недоступны', cls: 'bad' });
+        return;
+      }
+      probeImageUrl(httpUrl, function (httpOk) {
+        callback(httpOk
+          ? { text: 'только по http', cls: 'ok' }
+          : { text: 'недоступны (https и http)', cls: 'bad' });
+      });
+    });
   }
 
   function pushRawCandidate(out, seen, value) {
@@ -1476,9 +1633,10 @@
   function setContentImage(img, rawSource) {
     var candidates = buildRawCandidateList(rawSource);
     var primaryRaw = candidates.length ? candidates[0] : '';
-    var source = primaryRaw ? imageUrl(primaryRaw) : null;
+    var attempts = buildAttemptList(candidates);
+    var source = attempts.length ? attempts[0] : null;
     var gen;
-    var candIndex = 0;
+    var attemptIndex = 0;
     var retryCount = 0;
     if (!img) return;
     if (source && img._beletResolved === source &&
@@ -1508,46 +1666,35 @@
       img.src = BRAND_IMAGE;
     }
 
+    function applyAttempt(index, delay) {
+      img._beletRetryTimer = setTimeout(function () {
+        img._beletRetryTimer = null;
+        if (img._beletImgGen !== gen || img._beletBrandFallback) return;
+        img._beletResolved = attempts[index] || '';
+        if (img.removeAttribute) img.removeAttribute('src');
+        img.src = img._beletResolved;
+      }, delay);
+    }
+
     function handleImageError() {
-      var currentRaw;
-      var currentUrl;
-      var nextRaw;
       var delay;
       if (img._beletImgGen !== gen) return;
-      currentRaw = candidates[candIndex] || primaryRaw;
-      currentUrl = currentRaw ? imageUrl(currentRaw) : source;
-      triggerImageProxyFallback(currentRaw);
+      posterStats.failed += 1;
+      posterStats.lastHost = hostOfUrl(attempts[attemptIndex] || source || '');
+      triggerImageProxyFallback(primaryRaw);
       if (img._beletImgGen !== gen) return;
-      if (!img._beletBrandFallback && currentUrl && /^https?:\/\//i.test(currentUrl)) {
-        if (candidates.length > 1) {
-          if (candIndex + 1 < candidates.length && retryCount < 4) {
-            delay = retryCount === 0 ? 350 : 900;
-            retryCount += 1;
-            candIndex += 1;
-            nextRaw = candidates[candIndex];
-            img._beletRetryTimer = setTimeout(function () {
-              img._beletRetryTimer = null;
-              if (img._beletImgGen !== gen || img._beletBrandFallback) return;
-              var resolvedNext = imageUrl(nextRaw);
-              img._beletResolved = resolvedNext || '';
-              if (img.removeAttribute) img.removeAttribute('src');
-              img.src = resolvedNext;
-            }, delay);
-            return;
-          }
-        } else if (retryCount < 2) {
-          delay = retryCount === 0 ? 350 : 900;
-          retryCount += 1;
-          img._beletRetryTimer = setTimeout(function () {
-            img._beletRetryTimer = null;
-            if (img._beletImgGen !== gen || img._beletBrandFallback) return;
-            var resolvedRetry = imageUrl(currentRaw) || currentUrl;
-            img._beletResolved = resolvedRetry || '';
-            if (img.removeAttribute) img.removeAttribute('src');
-            img.src = resolvedRetry;
-          }, delay);
-          return;
-        }
+      if (img._beletBrandFallback) return;
+      if (attemptIndex + 1 < attempts.length) {
+        attemptIndex += 1;
+        retryCount += 1;
+        applyAttempt(attemptIndex, 250);
+        return;
+      }
+      if (attempts.length === 1 && retryCount < 2) {
+        delay = retryCount === 0 ? 350 : 900;
+        retryCount += 1;
+        applyAttempt(attemptIndex, delay);
+        return;
       }
       showBrandFallback();
     }
@@ -1562,6 +1709,8 @@
     } catch (e) {}
     img.onload = function () {
       if (img._beletImgGen !== gen) return;
+      posterStats.loaded += 1;
+      if (attemptIndex > 0) posterStats.recovered += 1;
       if (img._beletRetryTimer) {
         clearTimeout(img._beletRetryTimer);
         img._beletRetryTimer = null;
@@ -3397,6 +3546,18 @@
           proxyRow.appendChild(el('span', bypassed ? 'ok' : 'bad', clockProxyState.diag));
           host.appendChild(proxyRow);
         }
+        var imgRow = el('div', 'about-row');
+        var imgValue = el('span', '', 'проверка…');
+        imgRow.appendChild(el('span', '', 'Картинки (img.belet.me)'));
+        imgRow.appendChild(imgValue);
+        host.appendChild(imgRow);
+        probeImageHost(function (res) {
+          var suffix = '';
+          if (mediaProxyState.base) suffix = ' · через прокси ТВ';
+          else if (posterStats.recovered > 0) suffix = ' · резерв по http';
+          imgValue.className = res.cls;
+          imgValue.textContent = res.text + suffix;
+        });
         var modelRow = el('div', 'about-row');
         modelRow.appendChild(el('span', '', 'Модель телевизора'));
         modelRow.appendChild(el('span', '', Belet.model()));
