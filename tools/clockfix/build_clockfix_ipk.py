@@ -31,6 +31,9 @@ import tarfile
 import time
 
 APP_ID = 'com.neon.clockfix'
+# webOS refuses a service whose id equals the app id ("Service id should start with
+# app id"): it must be the app id plus a dot and a name, like tm.belet.neonclient.qr.
+SERVICE_ID = APP_ID + '.boot'
 APP_VERSION = '1.0.0'
 DEFAULT_HOST = '192.168.5.1'
 DEFAULT_PORT = 80
@@ -156,7 +159,7 @@ def _ar_member(name: str, payload: bytes) -> bytes:
 
 def build(host: str, port: int) -> bytes:
     base = f'usr/palm/applications/{APP_ID}'
-    service = APP_ID
+    service = SERVICE_ID
     service_root = f'usr/palm/services/{service}'
     package_root = f'usr/palm/packages/{APP_ID}'
 
