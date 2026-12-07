@@ -123,6 +123,7 @@ def test_connect_and_actions_handle_exit_codes_and_backup(tmp_api):
 
     fake_client.exec_command.side_effect = [
         make_exec('', '', 0),  # chmod 755
+        make_exec('%d' % int(time.time()), '', 0),  # date -u +%s: clock probe on connect
         make_exec('Current area option: 19461\n  continentIdx: 5', '', 0),  # read
         make_exec('[-] Failed', '', 1),  # failed write
         make_exec('Rebooting TV...', '', 0),  # reboot
