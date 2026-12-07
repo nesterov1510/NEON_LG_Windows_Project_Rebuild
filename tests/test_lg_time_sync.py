@@ -16,7 +16,13 @@ PC_EPOCH = 1767225600  # 2026-01-01T00:00:00Z
 
 # The generated watchdogs are POSIX shell scripts; Windows CI has no `sh`.
 SH_BIN = shutil.which('sh')
-posix_sh = pytest.mark.skipif(SH_BIN is None, reason='POSIX sh is required to run the TV scripts')
+# These two run the generated script against a fake luna bus and assert that a
+# non-root session cannot silently "set" the clock; Git Bash on Windows reports
+# success for `date -s`, so the check only makes sense on Linux/macOS.
+posix_sh = pytest.mark.skipif(
+    os.name == 'nt' or SH_BIN is None,
+    reason='needs a POSIX shell where date -s is refused for non-root users',
+)
 
 
 def test_pc_time_payload_and_epoch_parsing():
