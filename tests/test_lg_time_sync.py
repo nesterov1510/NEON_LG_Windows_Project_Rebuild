@@ -930,7 +930,7 @@ def test_service_accepts_the_client_poster_report(tmp_path):
             except Exception:
                 _time.sleep(0.2)
         assert ready
-        report = 'NEON diag · client 0.6.14\nimgs=24 withRaw=24 brandFallback=24'
+        report = 'NEON diag · client 0.6.15\nimgs=24 withRaw=24 brandFallback=24'
         request = urllib.request.Request(base + '/__diag', data=report.encode('utf-8'), method='POST')
         with urllib.request.urlopen(request, timeout=10) as resp:
             assert json.loads(resp.read().decode())['ok'] is True
@@ -939,7 +939,7 @@ def test_service_accepts_the_client_poster_report(tmp_path):
                 break
             _time.sleep(0.1)
         text = diag_path.read_text(encoding='utf-8')
-        assert 'NEON diag · client 0.6.14' in text
+        assert 'NEON diag · client 0.6.15' in text
         assert 'brandFallback=24' in text
     finally:
         proc.terminate()
