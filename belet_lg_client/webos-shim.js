@@ -223,7 +223,7 @@
    * URL, brand fallback, natural size — and posts the same text to the NEON
    * service (POST /__diag → /media/developer/temp/neon_diag.log on the TV).
    * One photo of the panel, or that log, explains the failure without guessing. */
-  var DIAG_BUILD = '0.6.11';
+  var DIAG_BUILD = '0.6.14';
   var diagPanel = null;
 
   function diagShort(value, limit) {

@@ -334,8 +334,19 @@ function buildDom() {
   add(osd, 'h1', 'playerTitle');
   add(osd, 'p', 'playerSubtitle');
   add(osd, 'div', 'playerBadge', 'osd-badge');
-  add(osd, 'button', 'playerAudioTracks', 'player-track-button focusable');
-  add(osd, 'button', 'playerSubtitleTracks', 'player-track-button focusable');
+  const trackControls = add(osd, 'div', null, 'player-track-controls');
+  const audioButton = add(trackControls, 'button', 'playerAudioTracks', 'player-track-button focusable audio-track');
+  add(audioButton, 'span', null, 'track-icon').textContent = '♫';
+  const audioCopy = add(audioButton, 'span', null, 'track-copy');
+  add(audioCopy, 'span', null, 'track-label').textContent = 'ОЗВУЧКА';
+  add(audioCopy, 'span', 'playerAudioTrackValue', 'track-value');
+  add(audioButton, 'span', null, 'track-chevron').textContent = '›';
+  const subtitleButton = add(trackControls, 'button', 'playerSubtitleTracks', 'player-track-button focusable subtitle-track');
+  add(subtitleButton, 'span', null, 'track-icon').textContent = 'CC';
+  const subtitleCopy = add(subtitleButton, 'span', null, 'track-copy');
+  add(subtitleCopy, 'span', null, 'track-label').textContent = 'СУБТИТРЫ';
+  add(subtitleCopy, 'span', 'playerSubtitleTrackValue', 'track-value');
+  add(subtitleButton, 'span', null, 'track-chevron').textContent = '›';
   add(osd, 'div', 'progress', 'progress');
   add(osd, 'div', 'progressBuffer', 'progress-buffer');
   add(osd, 'div', 'progressFill', 'progress-fill');
@@ -395,7 +406,7 @@ function buildDom() {
     'searchGrid', 'searchEmpty', 'detail', 'detailBackdrop', 'detailBackdropImg', 'detailPoster', 'detailTitle', 'detailMeta',
     'detailGenres', 'detailText', 'detailPlay', 'detailFav', 'detailTrailer', 'episodesSection', 'seasonChips',
     'episodeList', 'player', 'video', 'playerOsd', 'playerTitle', 'playerSubtitle', 'playerBadge',
-    'playerAudioTracks', 'playerSubtitleTracks', 'playerCaptions', 'progress',
+    'playerAudioTracks', 'playerAudioTrackValue', 'playerSubtitleTracks', 'playerSubtitleTrackValue', 'playerCaptions', 'progress',
     'progressBuffer', 'progressFill', 'progressKnob', 'timeNow', 'timeTotal', 'playerStatus', 'playerSpinner',
     'profile', 'profilePhone', 'profilePlan', 'profileRefresh', 'profileFavorites', 'profileHelp',
     'profileLogout', 'about', 'aboutStatus', 'aboutClockAlert', 'aboutRetest', 'aboutBack', 'numpad', 'numpadTitle', 'numpadValue',
@@ -928,9 +939,10 @@ FakeHls.Events = {
   NON_NATIVE_TEXT_TRACKS_FOUND: 'nonNativeTextTracksFound'
 };
 sandbox.Hls = FakeHls;
-sandbox.__beletWebOS = true;
+sandbox.__beletWebOS = false;
 avplayFail = true;
 avplayCalls.length = 0;
+store['belet.player.subtitle'] = 'none';
 route('/api/v3/files/701?type=4', 200, { sources: [
   { filename: 'https://cdn.example/a.m3u8', quality: '720p' },
   { filename: 'https://cdn.example/video/high?token=signed', type: 'application/vnd.apple.mpegurl', quality_label: '1080p' }
@@ -941,7 +953,17 @@ assert(hlsPlayer, 'hls.js instance created');
 assert.strictEqual(hlsPlayer.url, 'https://cdn.example/video/high?token=signed',
   'hls.js opens the selected original Belet source directly');
 assert.strictEqual(hlsPlayer.config.enableWorker, false, 'no blob workers, CSP stays strict');
-assert.strictEqual(hlsPlayer.config.renderTextTracksNatively, false, 'LG renders subtitles in the client overlay');
+assert.strictEqual(hlsPlayer.config.renderTextTracksNatively, false, 'Samsung renders HLS subtitles in the client overlay');
+assert.strictEqual(hlsPlayer.subtitleTrack, 1, 'Russian subtitles override the old off-by-default preference');
+assert.strictEqual(hlsPlayer.subtitleDisplay, true, 'automatic subtitle selection is enabled');
+assert(ids.playerSubtitleTrackValue.textContent.indexOf('Русский') >= 0, 'the subtitle control shows its active language');
+ids.video.currentTime = 55;
+hlsPlayer.handlers.cuesParsed({}, {
+  type: 'subtitles', track: 'subtitles1', cues: [{ startTime: 50, endTime: 60, text: 'Samsung subtitle overlay' }]
+});
+assert.strictEqual(ids.playerCaptions.textContent, 'Samsung subtitle overlay', 'Samsung renders HLS cues in the player overlay');
+assert(!ids.playerCaptions.classList.contains('hidden'), 'Samsung subtitle overlay is visible while cues are active');
+sandbox.__beletWebOS = true;
 assert.strictEqual(ids.video.paused, false, 'hls.js playback started on the video element');
 assert.strictEqual(avplayCalls.length, 0, 'Belet HLS/MSE is preferred before AVPlay');
 ids.video.currentTime = 0;
@@ -953,8 +975,14 @@ ids.video.currentTime = 1;
 frameRecovery.fn();
 assert(Math.abs(ids.video.currentTime - 1.1) < 0.001, 'LG nudges the HLS playhead once to reveal a missing first frame');
 ids.video.currentTime = 0;
-assert(ids.playerAudioTracks.textContent.indexOf('Авто') >= 0, 'audio track button defaults to automatic selection');
-assert(ids.playerSubtitleTracks.textContent.indexOf('Выкл.') >= 0, 'subtitles default to off like the Android player');
+assert.strictEqual(ids.playerAudioTrackValue.textContent, 'Авто', 'audio track button defaults to automatic selection');
+assert(ids.playerSubtitleTrackValue.textContent.indexOf('Русский') >= 0, 'Russian subtitles default on when available');
+assert.strictEqual(ids.playerAudioTracks.children[0].textContent, '♫', 'audio control has a dedicated icon');
+assert.strictEqual(ids.playerSubtitleTracks.children[0].textContent, 'CC', 'subtitle control has a dedicated icon');
+fireKey(13);
+assert.strictEqual(ids.video.paused, true, 'OK pauses playback while the OSD is visible');
+fireKey(13);
+assert.strictEqual(ids.video.paused, false, 'OK resumes playback');
 fireKey(38);
 assert.strictEqual(document.activeElement, ids.playerAudioTracks, 'UP exposes audio track controls to the TV remote');
 const timeBeforeTrackFocusSeek = ids.video.currentTime;
@@ -963,25 +991,32 @@ assert.strictEqual(ids.video.currentTime, timeBeforeTrackFocusSeek + 10, 'left/r
 fireKey(37);
 assert.strictEqual(ids.video.currentTime, timeBeforeTrackFocusSeek, 'rewind still works after leaving the track selector');
 fireKey(13);
-assert.strictEqual(ids.dialogTitle.textContent, 'Аудиодорожка', 'OK opens the audio selector');
+assert.strictEqual(ids.dialogTitle.textContent, 'Озвучка', 'UP opens the audio selector');
 const audioOption = ids.dialogActions.children.find(button => button.textContent.indexOf('English') >= 0);
 assert(audioOption, 'the HLS audio languages appear in the selector');
-audioOption.onclick();
+audioOption.focus();
+fireKey(13);
 assert.strictEqual(hlsPlayer.audioTrack, 1, 'selecting an option switches the HLS audio track');
 assert(ids.playerAudioTracks.textContent.indexOf('English') >= 0, 'audio selection is reflected on the OSD');
-fireKey(40);
 fireKey(13);
-assert.strictEqual(ids.dialogTitle.textContent, 'Субтитры', 'DOWN and OK open the subtitle selector');
+assert.strictEqual(ids.video.paused, true, 'OK pauses after the track dialog closes');
+fireKey(13);
+assert.strictEqual(ids.video.paused, false, 'OK resumes playback after track selection');
+fireKey(40);
+assert.strictEqual(document.activeElement, ids.playerSubtitleTracks, 'DOWN focuses the subtitle control');
+fireKey(13);
+assert.strictEqual(ids.dialogTitle.textContent, 'Субтитры', 'OK opens the focused subtitle selector');
 const subtitleOption = ids.dialogActions.children.find(button => button.textContent.indexOf('Русский') >= 0);
 assert(subtitleOption, 'the HLS subtitle languages appear in the selector');
-subtitleOption.onclick();
+subtitleOption.focus();
+fireKey(13);
 assert.strictEqual(hlsPlayer.subtitleTrack, 1, 'selecting an option switches the HLS subtitle track');
 assert.strictEqual(hlsPlayer.subtitleDisplay, true, 'selected HLS subtitles are displayed');
 hlsPlayer.handlers.cuesParsed({}, {
   type: 'subtitles', track: 'subtitles1', cues: [{ startTime: 0, endTime: 10, text: 'Тестовые субтитры' }]
 });
-assert.strictEqual(ids.playerCaptions.textContent, 'Тестовые субтитры', 'LG renders active HLS cues in its own subtitle overlay');
-assert(!ids.playerCaptions.classList.contains('hidden'), 'LG subtitle overlay is visible while cues are active');
+assert.strictEqual(ids.playerCaptions.textContent, 'Тестовые субтитры', 'active HLS cues render in the player overlay');
+assert(!ids.playerCaptions.classList.contains('hidden'), 'subtitle overlay is visible while cues are active');
 hlsPlayer.handlers.cuesParsed({}, {
   type: 'subtitles', track: 'subtitles1', cues: [{ startTime: 80, endTime: 90, text: 'Следующая фраза' }]
 });
@@ -997,19 +1032,19 @@ const subtitleOff = ids.dialogActions.children.find(button => button.textContent
 subtitleOff.onclick();
 assert.strictEqual(hlsPlayer.subtitleTrack, -1, 'the subtitle selector can turn captions off');
 assert.strictEqual(hlsPlayer.subtitleDisplay, false, 'turning captions off hides them');
-assert(ids.playerCaptions.classList.contains('hidden'), 'turning captions off clears the LG overlay');
+assert(ids.playerCaptions.classList.contains('hidden'), 'turning captions off clears the subtitle overlay');
 hlsPlayer.handlers.nonNativeTextTracksFound({}, {
   tracks: [{ _id: 'textTrack1', label: 'CC1', kind: 'captions', closedCaptions: { instreamId: 'CC1' } }]
 });
 fireKey(40);
 fireKey(13);
 const embeddedCaption = ids.dialogActions.children.find(button => button.textContent.indexOf('CC1') >= 0);
-assert(embeddedCaption, 'embedded HLS captions are added to the LG subtitle selector');
+assert(embeddedCaption, 'embedded HLS captions are added to the subtitle selector');
 embeddedCaption.onclick();
 hlsPlayer.handlers.cuesParsed({}, {
   type: 'captions', track: 'textTrack1', cues: [{ startTime: 0, endTime: 10000, text: 'CEA caption' }]
 });
-assert.strictEqual(ids.playerCaptions.textContent, 'CEA caption', 'LG renders embedded captions in its overlay');
+assert.strictEqual(ids.playerCaptions.textContent, 'CEA caption', 'embedded captions render in the player overlay');
 /* a fatal HLS error degrades to the next engine without losing the position */
 hlsPlayer.handlers.error({}, { fatal: true, details: 'manifestLoadError' });
 assert.strictEqual(hlsPlayer.destroyed, true, 'broken hls.js instance is destroyed');

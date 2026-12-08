@@ -191,9 +191,17 @@
           <div id="playerBadge" class="osd-badge"></div>
         </div>
         <div class="osd-bottom">
-          <div class="player-track-controls">
-            <button id="playerAudioTracks" class="player-track-button focusable" type="button" disabled>♫ Аудио</button>
-            <button id="playerSubtitleTracks" class="player-track-button focusable" type="button" disabled>CC Субтитры</button>
+          <div class="player-track-controls" role="group" aria-label="Дорожки воспроизведения">
+            <button id="playerAudioTracks" class="player-track-button focusable audio-track" type="button" aria-label="Выбрать озвучку" disabled>
+              <span class="track-icon" aria-hidden="true">♫</span>
+              <span class="track-copy"><span class="track-label">ОЗВУЧКА</span><span id="playerAudioTrackValue" class="track-value">Авто</span></span>
+              <span class="track-chevron" aria-hidden="true">›</span>
+            </button>
+            <button id="playerSubtitleTracks" class="player-track-button focusable subtitle-track" type="button" aria-label="Выбрать субтитры" disabled>
+              <span class="track-icon" aria-hidden="true">CC</span>
+              <span class="track-copy"><span class="track-label">СУБТИТРЫ</span><span id="playerSubtitleTrackValue" class="track-value">Выкл.</span></span>
+              <span class="track-chevron" aria-hidden="true">›</span>
+            </button>
           </div>
           <div id="progress" class="progress">
             <div id="progressBuffer" class="progress-buffer"></div>
@@ -202,7 +210,7 @@
           </div>
           <div class="osd-row">
             <span id="timeNow" class="time">00:00</span>
-            <span class="osd-hint">↑ — аудио · ↓ — субтитры · OK — пауза/выбор · ←/→ — 10 сек</span>
+            <span class="osd-hint">↑/↓ — дорожки · OK — пауза/выбор · ←/→ — 10 сек</span>
             <span id="timeTotal" class="time">00:00</span>
           </div>
         </div>

@@ -99,7 +99,7 @@ def test_shared_client_sources_are_identical_except_webos_overlays():
 def test_webos_package_has_its_own_version_above_the_tizen_one():
     manifest = belet_lg_client.manifest_version()
     webos = belet_lg_client.app_version()
-    assert manifest == '0.6.11', 'the Samsung widget version must not change unexpectedly'
+    assert manifest == '0.6.14', 'the Samsung widget version must not change unexpectedly'
     numeric = tuple(int(part) for part in webos.split('.'))
     assert len(numeric) == 3 and all(0 <= part <= 99 for part in numeric), 'appinfo.json needs x.y.z'
     assert numeric > tuple(int(part) for part in manifest.split('.')), 'webOS upgrades need a higher version'
