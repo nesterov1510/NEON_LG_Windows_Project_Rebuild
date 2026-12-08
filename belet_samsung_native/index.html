@@ -180,6 +180,7 @@
     <!-- Player -->
     <section id="player" class="screen hidden">
       <video id="video" playsinline preload="metadata"></video>
+      <div id="playerCaptions" class="player-captions hidden" aria-live="polite"></div>
       <object id="avPlayer" type="application/avplayer" class="hidden"></object>
       <div id="playerOsd" class="player-osd">
         <div class="osd-top">
@@ -190,6 +191,10 @@
           <div id="playerBadge" class="osd-badge"></div>
         </div>
         <div class="osd-bottom">
+          <div class="player-track-controls">
+            <button id="playerAudioTracks" class="player-track-button focusable" type="button" disabled>♫ Аудио</button>
+            <button id="playerSubtitleTracks" class="player-track-button focusable" type="button" disabled>CC Субтитры</button>
+          </div>
           <div id="progress" class="progress">
             <div id="progressBuffer" class="progress-buffer"></div>
             <div id="progressFill" class="progress-fill"></div>
@@ -197,7 +202,7 @@
           </div>
           <div class="osd-row">
             <span id="timeNow" class="time">00:00</span>
-            <span class="osd-hint">OK — пауза · ←/→ — 10 сек · RETURN — назад</span>
+            <span class="osd-hint">↑ — аудио · ↓ — субтитры · OK — пауза/выбор · ←/→ — 10 сек</span>
             <span id="timeTotal" class="time">00:00</span>
           </div>
         </div>

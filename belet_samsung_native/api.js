@@ -539,13 +539,46 @@
   /* ── Catalogue ──────────────────────────────────────────────────────── */
 
   function home(offset, limit, callback) {
-    // v2 is what belet.tm itself calls; v1 stays as a fallback for older deployments.
-    var url = HOSTS.home + '/api/v2/home_page?type_id=0&h_limit=12&limit=' + encodeURIComponent(limit) +
-      '&offset=' + encodeURIComponent(offset);
-    authorized({ method: 'GET', url: url, fallback: url.replace('/api/v2/', '/api/v1/'), timeout: 10000 }, function (err, data) {
-      if (err) return callback(err, null);
-      callback(null, listFrom(data));
-    });
+    var versions = [1, 2];
+    var lastError = null;
+
+    function hasRows(groups) {
+      var keys = ['movies', 'items', 'sports', 'banners', 'promotions', 'data', 'list', 'result'];
+      var i, j, group;
+      for (i = 0; i < groups.length; i += 1) {
+        group = groups[i];
+        if (Array.isArray(group) && group.length) return true;
+        if (!group || typeof group !== 'object') continue;
+        for (j = 0; j < keys.length; j += 1) {
+          if (Array.isArray(group[keys[j]]) && group[keys[j]].length) return true;
+        }
+        if (typeof group.id !== 'undefined' && group.type_id &&
+            (group.title || group.name || group.images || group.image || group.poster)) return true;
+      }
+      return false;
+    }
+
+    function tryVersion(index) {
+      var version;
+      var url;
+      if (index >= versions.length) return callback(lastError, []);
+      version = versions[index];
+      url = HOSTS.home + '/api/v' + version + '/home_page?type_id=0&h_limit=12&limit=' + encodeURIComponent(limit) +
+        '&offset=' + encodeURIComponent(offset);
+      authorized({ method: 'GET', url: url, timeout: 10000 }, function (err, data) {
+        var groups;
+        if (err) {
+          lastError = err;
+          if (err.kind === 'auth') return callback(err, null);
+          return tryVersion(index + 1);
+        }
+        groups = listFrom(data);
+        if (hasRows(groups) || index === versions.length - 1) return callback(null, groups);
+        tryVersion(index + 1);
+      });
+    }
+
+    tryVersion(0);
   }
 
   function categories(callback) {
@@ -555,23 +588,60 @@
     });
   }
 
-  // A category page on the site is `home_page?type_id=<category>`: the server answers with
-  // rows of movies. The TV grid flattens them and pages by row offset.
   function category(id, limit, offset, callback) {
-    var url = HOSTS.home + '/api/v2/home_page?type_id=' + encodeURIComponent(id) +
-      '&h_limit=12&limit=' + encodeURIComponent(limit) + '&offset=' + encodeURIComponent(offset);
-    authorized({ method: 'GET', url: url, fallback: url.replace('/api/v2/', '/api/v1/') }, function (err, data) {
-      if (err) return callback(err, null);
-      var groups = listFrom(data);
+    var versions = [1, 2];
+    var lastError = null;
+
+    function flattenGroups(groups) {
       var items = [];
       groups.forEach(function (group) {
-        var list = group && Array.isArray(group.items) ? group.items : (Array.isArray(group) ? group : []);
-        list.forEach(function (item) {
-          if (item && typeof item === 'object' && typeof item.id !== 'undefined' && item.type_id) items.push(item);
+        var list = null;
+        if (Array.isArray(group)) list = group;
+        else if (group && typeof group === 'object') {
+          if (Array.isArray(group.movies)) list = group.movies;
+          else if (Array.isArray(group.items)) list = group.items;
+          else if (Array.isArray(group.sports)) list = group.sports;
+          else if (Array.isArray(group.data)) list = group.data;
+          else if (Array.isArray(group.list)) list = group.list;
+          else if (Array.isArray(group.result)) list = group.result;
+          else if (typeof group.id !== 'undefined') list = [group];
+        }
+        (list || []).forEach(function (item) {
+          var content = item && (item.movie || item.item) ? (item.movie || item.item) : item;
+          if (!content || typeof content !== 'object' || typeof content.id === 'undefined') return;
+          if (content.type_id || content.title || content.name || content.images || content.image || content.poster) {
+            items.push(item);
+          }
         });
       });
-      callback(null, { items: items, rows: groups.length });
-    });
+      return items;
+    }
+
+    function tryVersion(index) {
+      var version;
+      var url;
+      if (index >= versions.length) return callback(lastError, { items: [], rows: 0 });
+      version = versions[index];
+      url = HOSTS.home + '/api/v' + version + '/home_page?type_id=' + encodeURIComponent(id) +
+        '&h_limit=12&limit=' + encodeURIComponent(limit) + '&offset=' + encodeURIComponent(offset);
+      authorized({ method: 'GET', url: url, timeout: 10000 }, function (err, data) {
+        var groups;
+        var items;
+        if (err) {
+          lastError = err;
+          if (err.kind === 'auth') return callback(err, null);
+          return tryVersion(index + 1);
+        }
+        groups = listFrom(data);
+        items = flattenGroups(groups);
+        if (items.length || index === versions.length - 1) {
+          return callback(null, { items: items, rows: groups.length });
+        }
+        tryVersion(index + 1);
+      });
+    }
+
+    tryVersion(0);
   }
 
   /**
@@ -601,10 +671,10 @@
   function seasons(movieId, callback) {
     var id = encodeURIComponent(movieId);
     var urls = [
-      HOSTS.film + '/api/v2/seasons?movie_id=' + id,
       HOSTS.film + '/api/v2/seasons?movieId=' + id,
+      HOSTS.film + '/api/v2/seasons?movie_id=' + id,
+      HOSTS.film + '/api/v1/seasons?movieId=' + id,
       HOSTS.film + '/api/v1/seasons?movie_id=' + id,
-      HOSTS.film + '/api/v1/seasons?movieId=' + id
     ];
     var lastError = null;
     function tryUrl(index) {
@@ -628,24 +698,20 @@
     options = options || {};
     var id = encodeURIComponent(seasonId);
     var limit = encodeURIComponent(options.limit || 100);
-    var urls = [
-      HOSTS.film + '/api/v2/episodes?season_id=' + id + '&limit=' + limit,
-      HOSTS.film + '/api/v2/episodes?seasonId=' + id + '&limit=' + limit,
-      HOSTS.film + '/api/v3/episodes?season_id=' + id + '&limit=' + limit +
-        '&current_position=' + encodeURIComponent(options.position || 1) +
-        '&direction=' + encodeURIComponent(options.direction || 'next')
-    ];
     var query = '?season_id=' + id + '&limit=' + limit +
       '&current_position=' + encodeURIComponent(options.position || 1) +
       '&direction=' + encodeURIComponent(options.direction || 'next');
     if (options.episodeId) query += '&episode_id=' + encodeURIComponent(options.episodeId);
-    urls.push(HOSTS.film + '/api/v3/episodes' + query);
-    urls.push(HOSTS.film + '/api/v3/episodes?seasonId=' + id + '&limit=' + limit +
+    var urls = [
+      HOSTS.film + '/api/v3/episodes' + query,
+      HOSTS.film + '/api/v2/episodes?season_id=' + id + '&limit=' + limit,
+      HOSTS.film + '/api/v2/episodes?seasonId=' + id + '&limit=' + limit
+    ];
+    var camelQuery = '?seasonId=' + id + '&limit=' + limit +
       '&current_position=' + encodeURIComponent(options.position || 1) +
-      '&direction=' + encodeURIComponent(options.direction || 'next'));
-    if (options.episodeId) {
-      urls[urls.length - 1] += '&episodeId=' + encodeURIComponent(options.episodeId);
-    }
+      '&direction=' + encodeURIComponent(options.direction || 'next');
+    if (options.episodeId) camelQuery += '&episodeId=' + encodeURIComponent(options.episodeId);
+    urls.push(HOSTS.film + '/api/v3/episodes' + camelQuery);
     var lastError = null;
     function tryUrl(index) {
       if (index >= urls.length) return callback(lastError, []);
@@ -776,8 +842,8 @@
   function favorites(callback) {
     authorized({
       method: 'GET',
-      url: HOSTS.film + '/api/v1/favorites',
-      fallback: HOSTS.film + '/api/v2/favorites'
+      url: HOSTS.film + '/api/v2/favorites',
+      fallback: HOSTS.film + '/api/v1/favorites'
     }, function (err, data) {
       if (err) return callback(err, null);
       callback(null, listFrom(data));

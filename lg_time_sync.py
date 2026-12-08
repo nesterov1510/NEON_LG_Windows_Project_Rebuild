@@ -1,4 +1,4 @@
-"""Align the LG webOS system clock with the PC through Developer Mode (no root).
+"""Keep the LG webOS system clock correct through Developer Mode (no root).
 
 A webOS TV without a working RTC (or with an automatic clock fighting an unreachable
 NTP server) boots at 1970 and every HTTPS request then fails certificate validation —
@@ -15,11 +15,11 @@ that pattern:
   ``time/setSystemTime`` names);
 * :func:`build_set_time_commands` — the shell ladder tried by the one-shot sync
   (Node+palmbus first, then ``luna-send-pub``, ``date -s`` only as a last resort);
-* :class:`TimeSourceServer` — a tiny LAN HTTP endpoint the TV watchdog polls for the
-  PC clock (``/time.txt`` returns the plain Unix epoch);
-* :func:`build_watchdog_script` — the on-TV script stored in the Developer Mode temp
-  directory (the same place as ``change_region.sh``): restores the saved epoch and
-  keeps following the PC.
+* :class:`TimeSourceServer` — a tiny LAN HTTP endpoint for one-shot PC syncs;
+* :func:`build_watchdog_script` — an optional on-TV script that follows the PC during
+  a connected session;
+* :func:`build_clock_service_js` — a boot service that follows the TV's current
+  gateway and falls back to NTP, even after Wi-Fi changes.
 
 Nothing is written outside the Developer Mode temp directory, so no permission error
 is possible and no Homebrew Channel is required.
@@ -479,13 +479,12 @@ class TimeSourceServer:
 # This is the only path that survives a power cycle without root. webOS runs the service
 # from services.json ("launchOnBoot": true) even for Developer Mode packages, and the
 # service talks to clock/setTime over palmbus — the same privileged role the region
-# script uses. The time itself comes from a LAN HTTP host: the router answers with a
-# Date header even when the TV's own DNS and LG time servers are unreachable.
+# script uses. Time comes from the current network gateway or public NTP servers.
 # --------------------------------------------------------------------------------------
 
 CLOCK_APP_ID = 'com.neon.clockfix'
 CLOCK_SERVICE_ID = CLOCK_APP_ID + '.boot'
-CLOCK_APP_VERSION = '1.3.0'
+CLOCK_APP_VERSION = '1.5.0'
 CLOCK_CONF_PATH = '/media/developer/temp/neon_clock.conf'
 CLOCK_LOG_TMP = '/tmp/neon_boot.log'
 CLOCK_LOG_MEDIA = '/media/developer/temp/neon_boot.log'
@@ -508,8 +507,8 @@ CLOCK_INDEX_HTML = """<!doctype html>
 <title>NEON clock</title>
 <body style="font:16px sans-serif;background:#111;color:#eee">
 <h1>NEON clock</h1>
-<p>Keeping the TV clock right without root: the service reads the time from the
-local network when the TV boots.</p>
+<p>Keeping the TV clock right without root: the service reads time from the current
+network gateway or NTP servers when the TV boots.</p>
 </body>
 """
 
@@ -524,26 +523,24 @@ def build_clock_conf(pc_host: str = '') -> str:
 
 
 def build_clock_service_js(pc_host: str = '', port: int = 80) -> str:
-    """Boot service: LAN Date header → clock/setTime, plus a light periodic re-check."""
-    baked = str(pc_host or '').strip()
-    if baked and not valid_host(baked):
+    """Boot service: current gateway, then NTP, plus a periodic re-check."""
+    legacy_host = str(pc_host or '').strip()
+    if legacy_host and not valid_host(legacy_host):
         raise ValueError('invalid PC host for the boot service: %r' % (pc_host,))
     return """'use strict';
 /*
  * NEON clock: keep the webOS clock right after a power cut, without root.
  *
- * Started by luna at boot (services.json launchOnBoot). Takes the time from the Date
- * header of a LAN HTTP host — the router keeps answering even when the TV's DNS and
- * LG time servers do not — and hands it to clock/setTime through palmbus.
- * Hosts, in order: %CONF% (written by NEON), the PC baked in at install time, and the
- * default gateway read from /proc/net/route.
+ * Started by luna at boot (services.json launchOnBoot). Tries the default gateway
+ * of the TV's current network, then NTP via that gateway, Cloudflare, and Google.
+ * No PC/LAN address is saved, so the service follows the TV when Wi-Fi changes.
  */
 var fs = require('fs');
 var http = require('http');
 var https = require('https');
+var dgram = require('dgram');
+var dns = require('dns');
 
-var CONF = process.env.NEON_CLOCK_CONF || "%CONF%";
-var BAKED = "%BAKED%";
 var LOGS = [process.env.NEON_CLOCK_LOG || "%LOGTMP%", "%LOGMEDIA%"];
 var DIAG_LOGS = [process.env.NEON_CLOCK_DIAG || "/media/developer/temp/neon_diag.log",
   "/tmp/neon_diag.log"];
@@ -551,6 +548,8 @@ var SETTIME = "luna://com.webos.service.systemservice/clock/setTime";
 var RESYNC_MS = %RESYNC% * 1000;
 var PORT = %PORT%;
 var DRIFT_OK = 5;
+var NTP_PORT = parseInt(process.env.NEON_CLOCK_NTP_PORT || '123', 10) || 123;
+var NTP_TIMEOUT_MS = 3500;
 
 function log(msg) {
   var line = new Date().toISOString() + " " + msg + "\\n";
@@ -576,19 +575,8 @@ function gateway() {
 }
 
 function hosts() {
-  var list = [];
-  try {
-    fs.readFileSync(CONF, "utf8").split("\\n").forEach(function (h) {
-      h = h.trim();
-      if (h) list.push(h);
-    });
-  } catch (e) { /* NEON has not written it yet */ }
-  if (BAKED) list.push(BAKED);
   var gw = gateway();
-  if (gw) list.push(gw);
-  var seen = {}, out = [];
-  list.forEach(function (h) { if (!seen[h]) { seen[h] = 1; out.push(h); } });
-  return out;
+  return gw ? [gw] : [];
 }
 
 // Some httpds (and proxies) send more than one Date header; node joins them into
@@ -604,7 +592,7 @@ function headerDate(res) {
 function fetchDate(host, cb) {
   var finished = false;
   function done(utc, info) { if (!finished) { finished = true; cb(utc, info); } }
-  var req = http.get({ host: host, port: PORT, path: "/", timeout: 6000 }, function (res) {
+  var req = http.get({ host: host, port: PORT, path: "/", timeout: 2500 }, function (res) {
     var header = headerDate(res);
     res.resume();
     var parsed = header ? Date.parse(header) : NaN;
@@ -615,10 +603,13 @@ function fetchDate(host, cb) {
 }
 
 function setClock(utc, cb) {
-  var pb;
-  try { pb = require("palmbus"); } catch (e1) {
-    try { pb = require("/usr/lib/node_modules/palmbus"); } catch (e2) { log("palmbus unavailable"); return cb(); }
+  var pb = null;
+  var modules = ["palmbus", "/usr/lib/node/palmbus", "/usr/lib/nodejs/palmbus",
+    "/usr/lib/node_modules/palmbus", "/media/developer/.node_modules/palmbus"];
+  for (var m = 0; m < modules.length && !pb; m++) {
+    try { pb = require(modules[m]); } catch (e) { }
   }
+  if (!pb) { log("palmbus unavailable"); return cb(); }
   var handle = null;
   try { handle = new pb.Handle(""); } catch (e1) {
     try { handle = new pb.Handle("", true); } catch (e2) { handle = null; }
@@ -637,6 +628,82 @@ function setClock(utc, cb) {
       if (--pending === 0) cb();
     }
   });
+}
+
+function ntpHosts() {
+  var configured = process.env.NEON_CLOCK_NTP_HOSTS;
+  var list = configured ? configured.split(",") : [gateway(), "time.cloudflare.com", "time.google.com"];
+  var seen = {}, out = [];
+  list.forEach(function (host) {
+    host = String(host || "").trim();
+    if (host && !seen[host]) { seen[host] = 1; out.push(host); }
+  });
+  return out;
+}
+
+function fetchNtp(host, cb) {
+  var socket = dgram.createSocket("udp4");
+  var finished = false;
+  var timer = setTimeout(function () { done(null, "timeout"); }, NTP_TIMEOUT_MS);
+  var packet = new Buffer(48);
+  var ipv4 = /^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}$/.test(host);
+
+  function done(utc, info) {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    try { socket.close(); } catch (e) { }
+    cb(utc, info);
+  }
+
+  for (var i = 0; i < packet.length; i++) packet[i] = 0;
+  packet[0] = 0x1b;
+  socket.on("error", function (error) { done(null, "socket error: " + error.message); });
+  socket.on("message", function (message) {
+    var seconds, fraction, utc, stratum, leap;
+    if (!message || message.length < 48) return done(null, "short NTP reply");
+    stratum = message[1];
+    leap = message[0] >> 6;
+    if (stratum < 1 || stratum > 15 || leap === 3) return done(null, "unsynchronized NTP reply");
+    seconds = message.readUInt32BE(40);
+    fraction = message.readUInt32BE(44);
+    utc = Math.floor(seconds - 2208988800 + fraction / 4294967296);
+    if (!isFinite(utc) || utc < 1700000000 || utc > 4102444800) return done(null, "invalid NTP epoch");
+    done(utc, new Date(utc * 1000).toISOString());
+  });
+
+  function send(address) {
+    socket.send(packet, 0, packet.length, NTP_PORT, address, function (error) {
+      if (error) done(null, "send error: " + error.message);
+    });
+  }
+
+  if (ipv4) send(host);
+  else dns.resolve4(host, function (error, addresses) {
+    if (error || !addresses || !addresses.length) return done(null, "DNS error: " + (error && error.message));
+    send(addresses[0]);
+  });
+}
+
+function applyTime(utc, source, done) {
+  var drift = Math.abs(Math.floor(Date.now() / 1000) - utc);
+  if (drift <= DRIFT_OK) { log(source + " clock already right (" + drift + "s), skipping"); return done(); }
+  log(source + " clock off by " + drift + "s, setting " + utc);
+  setClock(utc, done);
+}
+
+function syncNtp(done) {
+  var list = ntpHosts(), index = 0;
+  log("NTP hosts: " + (list.join(", ") || "none"));
+  (function next() {
+    if (index >= list.length) { log("no NTP time source answered"); return done(); }
+    var host = list[index++];
+    fetchNtp(host, function (utc, info) {
+      log("NTP " + host + " -> " + info);
+      if (!utc) return next();
+      applyTime(utc, "NTP " + host, done);
+    });
+  })();
 }
 
 /* ── media proxy ──────────────────────────────────────────────────────────
@@ -935,17 +1002,17 @@ function startProxy() {
 
 function sync(done) {
   var list = hosts(), index = 0;
-  log("lan hosts: " + (list.join(", ") || "none"));
+  log("current Wi-Fi gateway: " + (list.join(", ") || "none"));
   (function next() {
-    if (index >= list.length) { log("no LAN time source answered"); return done(); }
+    if (index >= list.length) {
+      log("no gateway HTTP time source answered; trying NTP on current network");
+      return syncNtp(done);
+    }
     var host = list[index++];
     fetchDate(host, function (utc, info) {
       log(host + " -> " + info);
       if (!utc) return next();
-      var drift = Math.abs(Math.floor(Date.now() / 1000) - utc);
-      if (drift <= DRIFT_OK) { log("clock already right (" + drift + "s), skipping"); return done(); }
-      log("clock off by " + drift + "s, setting " + utc);
-      setClock(utc, done);
+      applyTime(utc, "HTTP gateway " + host, done);
     });
   })();
 }
@@ -956,9 +1023,7 @@ sync(function () {
   setTimeout(function () { log("done"); }, 1500);
   setInterval(function () { sync(function () { }); }, RESYNC_MS);
 });
-""".replace('%CONF%', CLOCK_CONF_PATH) \
-    .replace('%BAKED%', baked) \
-    .replace('%LOGTMP%', CLOCK_LOG_TMP) \
+""".replace('%LOGTMP%', CLOCK_LOG_TMP) \
     .replace('%LOGMEDIA%', CLOCK_LOG_MEDIA) \
     .replace('%RESYNC%', str(CLOCK_RESYNC_SECONDS)) \
     .replace('%PROXYPORT%', str(int(CLOCK_PROXY_PORT))) \
@@ -1012,10 +1077,10 @@ def build_clock_fix_ipk(pc_host: str = '', port: int = 80) -> bytes:
     }
     services = {
         'id': CLOCK_SERVICE_ID,
-        'description': 'NEON TV clock from the local network',
+        'description': 'NEON TV clock from current network and NTP',
         'services': [{
             'name': CLOCK_SERVICE_ID,
-            'description': 'Set the webOS clock from a LAN Date header at boot',
+            'description': 'Set the webOS clock from the current network at boot',
             'launchOnBoot': True,
         }],
     }
@@ -1038,7 +1103,7 @@ def build_clock_fix_ipk(pc_host: str = '', port: int = 80) -> bytes:
         'Maintainer: NEON\n'
         'Section: misc\n'
         'Priority: optional\n'
-        'Description: NEON TV clock from the local network\n'
+        'Description: NEON TV clock from current network and NTP\n'
     )
     return b''.join([
         b'!<arch>\n',

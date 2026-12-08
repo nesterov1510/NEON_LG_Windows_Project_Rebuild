@@ -20,6 +20,7 @@
   var doc = global.document;
   var modelName = '';
   var realOsVersion = '';
+  global.__beletWebOS = true;
 
   /* wire() and screen() iterate querySelectorAll results. Older webOS DOMs
    * lack NodeList.forEach even though Array.forEach is available. Install it

@@ -10,11 +10,11 @@ hand over SSH:
     python3 tools/clockfix/build_clockfix_ipk.py /tmp/neon-clockfix.ipk --host 192.168.5.1
 
 The package is a webOS app plus a service with ``"launchOnBoot": true``. At every boot
-the service reads the ``Date:`` header of the first answering LAN HTTP host (the host
-baked in here, the address NEON wrote to ``/media/developer/temp/neon_clock.conf``, or
-the default gateway from ``/proc/net/route``) and sets the webOS clock through palmbus
-``clock/setTime`` — no root, no Homebrew. Logs: ``/tmp/neon_boot.log`` and
-``/media/developer/temp/neon_boot.log``.
+the service reads time from the TV's current gateway, then tries NTP on the current
+network (Cloudflare and Google fallbacks) and sets the clock through palmbus
+``clock/setTime``. No PC address is baked into the package, so it follows the TV when
+Wi-Fi changes. Internet and outbound UDP 123 are needed when the gateway does not
+provide time. Logs: ``/tmp/neon_boot.log`` and ``/media/developer/temp/neon_boot.log``.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ APP_ID = lg_time_sync.CLOCK_APP_ID
 # app id"): it must be the app id plus a dot and a name, like tm.belet.neonclient.qr.
 SERVICE_ID = lg_time_sync.CLOCK_SERVICE_ID
 APP_VERSION = lg_time_sync.CLOCK_APP_VERSION
-DEFAULT_HOST = '192.168.5.1'
+DEFAULT_HOST = ''
 DEFAULT_PORT = 80
 
 
@@ -46,7 +46,8 @@ def build(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> bytes:
 def main() -> int:
     parser = argparse.ArgumentParser(description='Build the NEON clock-fix IPK')
     parser.add_argument('output', nargs='?', default='neon-clockfix.ipk')
-    parser.add_argument('--host', default=DEFAULT_HOST, help='LAN host whose Date header is used')
+    parser.add_argument('--host', default=DEFAULT_HOST,
+                        help='deprecated compatibility option; no fixed host is embedded')
     parser.add_argument('--port', type=int, default=DEFAULT_PORT)
     args = parser.parse_args()
     if args.host and not lg_time_sync.valid_host(args.host):
@@ -55,7 +56,7 @@ def main() -> int:
     out = os.path.abspath(args.output)
     with open(out, 'wb') as fh:
         fh.write(payload)
-    print('wrote %s (%d bytes), time source http://%s:%d/' % (out, len(payload), args.host, args.port))
+    print('wrote %s (%d bytes), time source: current gateway and NTP' % (out, len(payload)))
     return 0
 
 

@@ -321,6 +321,7 @@ function buildDom() {
 
   const player = add(main, 'section', 'player', 'screen hidden');
   const video = add(player, 'video', 'video');
+  add(player, 'div', 'playerCaptions', 'player-captions hidden');
   add(player, 'object', 'avPlayer', 'hidden');
   video.paused = true;
   video.currentTime = 0;
@@ -333,6 +334,8 @@ function buildDom() {
   add(osd, 'h1', 'playerTitle');
   add(osd, 'p', 'playerSubtitle');
   add(osd, 'div', 'playerBadge', 'osd-badge');
+  add(osd, 'button', 'playerAudioTracks', 'player-track-button focusable');
+  add(osd, 'button', 'playerSubtitleTracks', 'player-track-button focusable');
   add(osd, 'div', 'progress', 'progress');
   add(osd, 'div', 'progressBuffer', 'progress-buffer');
   add(osd, 'div', 'progressFill', 'progress-fill');
@@ -391,7 +394,8 @@ function buildDom() {
     'browseGrid', 'browseMore', 'browseMoreBtn', 'browseEmpty', 'search', 'searchField', 'searchValue',
     'searchGrid', 'searchEmpty', 'detail', 'detailBackdrop', 'detailBackdropImg', 'detailPoster', 'detailTitle', 'detailMeta',
     'detailGenres', 'detailText', 'detailPlay', 'detailFav', 'detailTrailer', 'episodesSection', 'seasonChips',
-    'episodeList', 'player', 'video', 'playerOsd', 'playerTitle', 'playerSubtitle', 'playerBadge', 'progress',
+    'episodeList', 'player', 'video', 'playerOsd', 'playerTitle', 'playerSubtitle', 'playerBadge',
+    'playerAudioTracks', 'playerSubtitleTracks', 'playerCaptions', 'progress',
     'progressBuffer', 'progressFill', 'progressKnob', 'timeNow', 'timeTotal', 'playerStatus', 'playerSpinner',
     'profile', 'profilePhone', 'profilePlan', 'profileRefresh', 'profileFavorites', 'profileHelp',
     'profileLogout', 'about', 'aboutStatus', 'aboutClockAlert', 'aboutRetest', 'aboutBack', 'numpad', 'numpadTitle', 'numpadValue',
@@ -609,7 +613,7 @@ function testQrLogin() {
   runTimers();
   if (!webosQr) route('/api/v1/auth/check-qrcode', 200, { token: 'qr-access', refresh_token: 'qr-refresh' });
   route('/api/v1/users/device', 200, { msg: 'Successfully added' });
-  route('/api/v2/home_page', 200, { status: 'ok', result: [] });
+  route(/\/api\/v2\/home_page\?type_id=0&/, 200, { status: 'ok', result: [] });
   runTimers();
   assert.strictEqual(JSON.parse(store.neon_belet_samsung_session_v2).token, 'qr-access');
   assert(!ids.home.classList.contains('hidden'), 'QR login opens home');
@@ -670,7 +674,7 @@ assert(!ids.loginCode.classList.contains('hidden'), 'code step is shown');
 /* 4. Confirm the code and receive the session */
 route('/api/v1/auth/check-code-mobile', 200, { token: 'access-token', refresh_token: 'refresh-token' });
 route('/api/v1/users/device', 200, { msg: 'Successfully added' });
-route('/api/v2/home_page', 200, {
+route(/\/api\/v2\/home_page\?type_id=0&/, 200, {
   status: 'ok',
   result: [
     {
@@ -883,6 +887,12 @@ class FakeHls {
   constructor(config) {
     this.config = config;
     this.handlers = {};
+    this.audioTracks = FakeHls.trackFixture.audio.slice();
+    this.subtitleTracks = FakeHls.trackFixture.subtitles.slice();
+    this.audioTrack = -1;
+    this.subtitleTrack = -1;
+    this.subtitleDisplay = false;
+    this.levels = [{ videoCodec: 'avc1.4d401f', attrs: { CODECS: 'avc1.4d401f,mp4a.40.2' } }];
     FakeHls.instances.push(this);
   }
   on(event, callback) { this.handlers[event] = callback; }
@@ -905,10 +915,20 @@ class FakeHlsLoader {
   getResponseHeader() { return null; }
 }
 FakeHls.instances = [];
+FakeHls.trackFixture = {
+  audio: [{ name: 'Русский', lang: 'ru' }, { name: 'English', lang: 'en' }],
+  subtitles: [{ name: 'English', lang: 'en' }, { name: 'Русский', lang: 'ru' }]
+};
 FakeHls.isSupported = () => true;
 FakeHls.DefaultConfig = { loader: FakeHlsLoader };
-FakeHls.Events = { MEDIA_ATTACHED: 'mediaAttached', MANIFEST_PARSED: 'manifestParsed', LEVEL_LOADED: 'levelLoaded', ERROR: 'error' };
+FakeHls.Events = {
+  MEDIA_ATTACHED: 'mediaAttached', MANIFEST_PARSED: 'manifestParsed', LEVEL_LOADED: 'levelLoaded', ERROR: 'error',
+  AUDIO_TRACKS_UPDATED: 'audioTracksUpdated', SUBTITLE_TRACKS_UPDATED: 'subtitleTracksUpdated',
+  AUDIO_TRACK_SWITCHED: 'audioTrackSwitched', SUBTITLE_TRACK_SWITCH: 'subtitleTrackSwitch', CUES_PARSED: 'cuesParsed',
+  NON_NATIVE_TEXT_TRACKS_FOUND: 'nonNativeTextTracksFound'
+};
 sandbox.Hls = FakeHls;
+sandbox.__beletWebOS = true;
 avplayFail = true;
 avplayCalls.length = 0;
 route('/api/v3/files/701?type=4', 200, { sources: [
@@ -921,8 +941,75 @@ assert(hlsPlayer, 'hls.js instance created');
 assert.strictEqual(hlsPlayer.url, 'https://cdn.example/video/high?token=signed',
   'hls.js opens the selected original Belet source directly');
 assert.strictEqual(hlsPlayer.config.enableWorker, false, 'no blob workers, CSP stays strict');
+assert.strictEqual(hlsPlayer.config.renderTextTracksNatively, false, 'LG renders subtitles in the client overlay');
 assert.strictEqual(ids.video.paused, false, 'hls.js playback started on the video element');
 assert.strictEqual(avplayCalls.length, 0, 'Belet HLS/MSE is preferred before AVPlay');
+ids.video.currentTime = 0;
+ids.video.dispatch('playing');
+const frameRecovery = timers.find(timer => timer.delay === 1800);
+assert(frameRecovery, 'LG schedules a guarded first-frame recovery after playback starts');
+timers.splice(timers.indexOf(frameRecovery), 1);
+ids.video.currentTime = 1;
+frameRecovery.fn();
+assert(Math.abs(ids.video.currentTime - 1.1) < 0.001, 'LG nudges the HLS playhead once to reveal a missing first frame');
+ids.video.currentTime = 0;
+assert(ids.playerAudioTracks.textContent.indexOf('Авто') >= 0, 'audio track button defaults to automatic selection');
+assert(ids.playerSubtitleTracks.textContent.indexOf('Выкл.') >= 0, 'subtitles default to off like the Android player');
+fireKey(38);
+assert.strictEqual(document.activeElement, ids.playerAudioTracks, 'UP exposes audio track controls to the TV remote');
+const timeBeforeTrackFocusSeek = ids.video.currentTime;
+fireKey(39);
+assert.strictEqual(ids.video.currentTime, timeBeforeTrackFocusSeek + 10, 'left/right still seek while a track button has focus');
+fireKey(37);
+assert.strictEqual(ids.video.currentTime, timeBeforeTrackFocusSeek, 'rewind still works after leaving the track selector');
+fireKey(13);
+assert.strictEqual(ids.dialogTitle.textContent, 'Аудиодорожка', 'OK opens the audio selector');
+const audioOption = ids.dialogActions.children.find(button => button.textContent.indexOf('English') >= 0);
+assert(audioOption, 'the HLS audio languages appear in the selector');
+audioOption.onclick();
+assert.strictEqual(hlsPlayer.audioTrack, 1, 'selecting an option switches the HLS audio track');
+assert(ids.playerAudioTracks.textContent.indexOf('English') >= 0, 'audio selection is reflected on the OSD');
+fireKey(40);
+fireKey(13);
+assert.strictEqual(ids.dialogTitle.textContent, 'Субтитры', 'DOWN and OK open the subtitle selector');
+const subtitleOption = ids.dialogActions.children.find(button => button.textContent.indexOf('Русский') >= 0);
+assert(subtitleOption, 'the HLS subtitle languages appear in the selector');
+subtitleOption.onclick();
+assert.strictEqual(hlsPlayer.subtitleTrack, 1, 'selecting an option switches the HLS subtitle track');
+assert.strictEqual(hlsPlayer.subtitleDisplay, true, 'selected HLS subtitles are displayed');
+hlsPlayer.handlers.cuesParsed({}, {
+  type: 'subtitles', track: 'subtitles1', cues: [{ startTime: 0, endTime: 10, text: 'Тестовые субтитры' }]
+});
+assert.strictEqual(ids.playerCaptions.textContent, 'Тестовые субтитры', 'LG renders active HLS cues in its own subtitle overlay');
+assert(!ids.playerCaptions.classList.contains('hidden'), 'LG subtitle overlay is visible while cues are active');
+hlsPlayer.handlers.cuesParsed({}, {
+  type: 'subtitles', track: 'subtitles1', cues: [{ startTime: 80, endTime: 90, text: 'Следующая фраза' }]
+});
+assert.strictEqual(ids.playerCaptions.textContent, 'Тестовые субтитры', 'parsing a later subtitle fragment keeps earlier cues until they play');
+ids.video.currentTime = 85;
+ids.video.dispatch('timeupdate');
+assert.strictEqual(ids.playerCaptions.textContent, 'Следующая фраза', 'accumulated cues appear when playback reaches their time');
+ids.video.currentTime = 0;
+ids.video.dispatch('timeupdate');
+fireKey(40);
+fireKey(13);
+const subtitleOff = ids.dialogActions.children.find(button => button.textContent.indexOf('Выкл.') >= 0);
+subtitleOff.onclick();
+assert.strictEqual(hlsPlayer.subtitleTrack, -1, 'the subtitle selector can turn captions off');
+assert.strictEqual(hlsPlayer.subtitleDisplay, false, 'turning captions off hides them');
+assert(ids.playerCaptions.classList.contains('hidden'), 'turning captions off clears the LG overlay');
+hlsPlayer.handlers.nonNativeTextTracksFound({}, {
+  tracks: [{ _id: 'textTrack1', label: 'CC1', kind: 'captions', closedCaptions: { instreamId: 'CC1' } }]
+});
+fireKey(40);
+fireKey(13);
+const embeddedCaption = ids.dialogActions.children.find(button => button.textContent.indexOf('CC1') >= 0);
+assert(embeddedCaption, 'embedded HLS captions are added to the LG subtitle selector');
+embeddedCaption.onclick();
+hlsPlayer.handlers.cuesParsed({}, {
+  type: 'captions', track: 'textTrack1', cues: [{ startTime: 0, endTime: 10000, text: 'CEA caption' }]
+});
+assert.strictEqual(ids.playerCaptions.textContent, 'CEA caption', 'LG renders embedded captions in its overlay');
 /* a fatal HLS error degrades to the next engine without losing the position */
 hlsPlayer.handlers.error({}, { fatal: true, details: 'manifestLoadError' });
 assert.strictEqual(hlsPlayer.destroyed, true, 'broken hls.js instance is destroyed');
@@ -1013,6 +1100,7 @@ assert.strictEqual(ids.browseGrid.querySelectorAll('.card').length, 3, 'more but
 assert(!ids.browseMore.classList.contains('hidden'), 'paging stays available while rows arrive');
 
 route(/type_id=1&/, 200, { status: 'ok', result: [] });
+route(/\/api\/v2\/home_page\?type_id=1&/, 200, { status: 'ok', result: [] });
 click(ids.browseMoreBtn);
 assert(ids.browseMore.classList.contains('hidden'), 'paging stops on an empty page');
 fireKey(10009);

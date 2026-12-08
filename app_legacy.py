@@ -787,6 +787,24 @@ class NeonWindow(QMainWindow):
         lg_clock_row.addWidget(self.btn_lg_clock_on, 1)
         lg_clock_row.addWidget(self.btn_lg_clock_off, 1)
         bl.addLayout(lg_clock_row)
+        lg_devmode_row = QHBoxLayout()
+        lg_devmode_row.setSpacing(8)
+        self.btn_lg_devmode_install = QPushButton()
+        self.btn_lg_devmode_install.setObjectName('NormalBtn')
+        self.btn_lg_devmode_install.setCursor(Qt.PointingHandCursor)
+        self.btn_lg_devmode_install.clicked.connect(self.install_lg_devmode_renewal)
+        self.btn_lg_devmode_status = QPushButton()
+        self.btn_lg_devmode_status.setObjectName('NormalBtn')
+        self.btn_lg_devmode_status.setCursor(Qt.PointingHandCursor)
+        self.btn_lg_devmode_status.clicked.connect(self.check_lg_devmode_renewal)
+        self.btn_lg_devmode_remove = QPushButton()
+        self.btn_lg_devmode_remove.setObjectName('DangerBtn')
+        self.btn_lg_devmode_remove.setCursor(Qt.PointingHandCursor)
+        self.btn_lg_devmode_remove.clicked.connect(self.remove_lg_devmode_renewal)
+        lg_devmode_row.addWidget(self.btn_lg_devmode_install, 1)
+        lg_devmode_row.addWidget(self.btn_lg_devmode_status, 1)
+        lg_devmode_row.addWidget(self.btn_lg_devmode_remove, 1)
+        bl.addLayout(lg_devmode_row)
         left.addWidget(belet_card)
 
         # Card 4: Alem TV App (telecom.alemtv.tm)
@@ -3582,6 +3600,9 @@ class NeonWindow(QMainWindow):
         self.lg_timesync_hint.setText(self.t('lg_timesync_hint'))
         self.btn_lg_clock_on.setText(self.t('btn_lg_clock_on'))
         self.btn_lg_clock_off.setText(self.t('btn_lg_clock_off'))
+        self.btn_lg_devmode_install.setText(self.t('btn_lg_devmode_install'))
+        self.btn_lg_devmode_status.setText(self.t('btn_lg_devmode_status'))
+        self.btn_lg_devmode_remove.setText(self.t('btn_lg_devmode_remove'))
 
         self.lbl_alem.setText(self.t('card_alemtv'))
         self.alem_desc.setText(self.t('alemtv_desc'))
@@ -4926,6 +4947,59 @@ class NeonWindow(QMainWindow):
                 str(result.get('error') or self.t('lg_clock_failed')),
                 'warn',
             )
+
+    def install_lg_devmode_renewal(self):
+        if not self.tv_connected:
+            self.toast.show_toast(
+                'Сначала подключитесь к телевизору.' if self.lang == 'ru' else 'Connect to the TV first.',
+                'warn',
+            )
+            return
+        self.log('$ appInstallService/dev/install com.neon.devmode.renewal (start weekly service)')
+        self._run_async('tv', self.api.install_lg_devmode_renewal,
+                        lambda result: self._on_lg_devmode_renewal_result(result, 'install'))
+
+    def check_lg_devmode_renewal(self):
+        if not self.tv_connected:
+            self.toast.show_toast(
+                'Сначала подключитесь к телевизору.' if self.lang == 'ru' else 'Connect to the TV first.',
+                'warn',
+            )
+            return
+        self.log('$ check com.neon.devmode.renewal state and log')
+        self._run_async('tv', self.api.lg_devmode_renewal_state,
+                        lambda result: self._on_lg_devmode_renewal_result(result, 'status'))
+
+    def remove_lg_devmode_renewal(self):
+        if not self.tv_connected:
+            self.toast.show_toast(
+                'Сначала подключитесь к телевизору.' if self.lang == 'ru' else 'Connect to the TV first.',
+                'warn',
+            )
+            return
+        self.log('$ appInstallService/dev/remove com.neon.devmode.renewal')
+        self._run_async('tv', self.api.remove_lg_devmode_renewal,
+                        lambda result: self._on_lg_devmode_renewal_result(result, 'remove'))
+
+    def _on_lg_devmode_renewal_result(self, result, action):
+        result = result or {}
+        for line in str(result.get('output') or '').splitlines():
+            if line.strip():
+                self.log(line)
+        if not result.get('ok'):
+            self.toast.show_toast(str(result.get('error') or 'DevMode renewal failed.'), 'warn')
+            return
+        state = result.get('state') or {}
+        if action == 'status':
+            if result.get('installed'):
+                message = 'Продление DevMode: %s' % (state.get('status') or 'сервис установлен')
+            else:
+                message = 'Сервис продления DevMode не установлен.'
+        elif action == 'remove':
+            message = 'Сервис продления DevMode удалён.'
+        else:
+            message = 'Сервис установлен; статус: %s' % (state.get('status') or 'проверьте журнал')
+        self.toast.show_toast(message, 'info')
 
     def remove_lg_belet_client(self):
         if not self.tv_connected:

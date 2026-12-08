@@ -34,6 +34,7 @@ import happ_client
 import msb_callback
 import belet_lg_client
 import lg_time_sync
+import lg_devmode_renewal
 from local_tv_packages import read_package, validate_ipk, validate_tizen_package, validate_wgt
 from samsung_catalog import (
     CATALOG_REPO_URL,
@@ -1296,36 +1297,32 @@ class Api:
         """Install the tiny package whose service fixes the clock at every boot.
 
         This is the only way the time survives a power cut on a Developer Mode set:
-        webOS itself starts the service (``launchOnBoot``), it reads the Date header of
-        a LAN host and writes the clock over palmbus. No root, no Homebrew, and no PC
-        application running while the TV is on.
+        webOS itself starts the service (``launchOnBoot``), it reads the current
+        gateway or NTP and writes the clock over palmbus. No fixed PC IP is stored, so
+        it follows the TV when Wi-Fi changes. No root, no Homebrew, or PC is required.
         """
         if not self.client:
             return {'ok': False, 'disconnected': True, 'error': 'Not connected to a TV.',
                     'output': '[!] Not connected.'}
-        host = str(pc_host or self._lg_pc_lan_ip() or '').strip()
-        if host and not lg_time_sync.valid_host(host):
-            host = ''
         try:
             self._lg_put_text(lg_time_sync.CLOCK_CONF_PATH,
-                              lg_time_sync.build_clock_conf(host), 0o644)
+                              '', 0o644)
         except Exception:
-            pass  # the service also tries the baked-in host and the default gateway
+            pass
 
         if not force:
-            # Same version already on the TV? Then only the conf above needs refreshing —
-            # a reinstall on every reconnect would cost a package upload for nothing.
+            # Same version already on the TV? Avoid a package upload on reconnect.
             state = self.lg_clock_service_state()
             if state.get('installed') and not state.get('outdated'):
                 return {
                     'ok': True,
                     'already': True,
-                    'output': '[+] Сервис NEON уже установлен на ТВ (версия %s); адрес источника времени обновлён.'
+                    'output': '[+] Сервис NEON уже установлен на ТВ (версия %s); он использует сеть самого ТВ.'
                               % (state.get('version') or lg_time_sync.CLOCK_APP_VERSION),
                 }
 
         result = self._install_webos_package(
-            lambda: lg_time_sync.build_clock_fix_ipk(host),
+            lambda: lg_time_sync.build_clock_fix_ipk(),
             lg_time_sync.CLOCK_APP_ID,
             lg_time_sync.CLOCK_IPK_NAME,
             'NEON clock boot service (LG)',
@@ -1333,7 +1330,7 @@ class Api:
         )
         if result.get('ok'):
             result['output'] = (result.get('output') or '') + (
-                '\n[+] Автозапуск часов установлен: после включения ТВ время подтянется из локальной сети.')
+                '\n[+] Автозапуск часов установлен: после включения ТВ время берётся из текущей сети ТВ.')
             self._lg_clock_service_installed = True
         return result
 
@@ -1343,6 +1340,133 @@ class Api:
         if result.get('ok'):
             self._lg_clock_service_installed = False
         return result
+
+    def lg_devmode_renewal_state(self):
+        """Read the on-TV DevMode renewal service state and recent log."""
+        if not self.client:
+            return {'ok': False, 'disconnected': True, 'installed': False, 'output': '[!] Not connected.'}
+        app_dir = '/media/developer/apps/usr/palm/applications/' + lg_devmode_renewal.APP_ID
+        service_dir = '/media/developer/apps/usr/palm/services/' + lg_devmode_renewal.SERVICE_ID
+        state_path = lg_devmode_renewal.STATE_PATH
+        log_path = lg_devmode_renewal.LOG_PATH
+        pid_path = lg_devmode_renewal.PID_PATH
+        lines = []
+        command = (
+            'if [ -d %s ] && [ -d %s ]; then echo NEON_DEVMODE_RENEWAL_INSTALLED; '
+            'else echo NEON_DEVMODE_RENEWAL_MISSING; fi; '
+            'cat %s/appinfo.json 2>/dev/null; '
+            'echo NEON_DEVMODE_STATE_BEGIN; cat %s 2>/dev/null; echo NEON_DEVMODE_STATE_END; '
+            'echo NEON_DEVMODE_LOG_BEGIN; tail -n 30 %s 2>/dev/null; echo NEON_DEVMODE_LOG_END; '
+            'echo NEON_DEVMODE_PROCESS_BEGIN; '
+            'if [ -s %s ]; then PID=$(cat %s); if kill -0 "$PID" 2>/dev/null; '
+            'then echo "active pid=$PID"; else echo "stale pid=$PID"; fi; else echo "pid file missing"; fi; '
+            'echo NEON_DEVMODE_PROCESS_END'
+        ) % tuple(shlex.quote(path) for path in
+                   (app_dir, service_dir, app_dir, state_path, log_path, pid_path, pid_path))
+        try:
+            self._exec(command, lines, timeout=15)
+        except Exception as exc:
+            return {'ok': False, 'error': str(exc), 'installed': False, 'output': str(exc)}
+        text = '\n'.join(lines)
+        state = None
+        state_match = re.search(r'NEON_DEVMODE_STATE_BEGIN\s*(.*?)\s*NEON_DEVMODE_STATE_END', text, re.S)
+        if state_match and state_match.group(1).strip():
+            try:
+                state = json.loads(state_match.group(1))
+            except (ValueError, TypeError):
+                state = {'raw': state_match.group(1).strip()}
+        log_match = re.search(r'NEON_DEVMODE_LOG_BEGIN\s*(.*?)\s*NEON_DEVMODE_LOG_END', text, re.S)
+        process_match = re.search(r'NEON_DEVMODE_PROCESS_BEGIN\s*(.*?)\s*NEON_DEVMODE_PROCESS_END', text, re.S)
+        version_match = re.search(r'"version"\s*:\s*"([^"]+)"', text)
+        return {
+            'ok': True,
+            'installed': 'NEON_DEVMODE_RENEWAL_INSTALLED' in text,
+            'version': version_match.group(1) if version_match else '',
+            'state': state,
+            'log': log_match.group(1).strip() if log_match else '',
+            'process_active': bool(process_match and process_match.group(1).strip()),
+            'output': text,
+        }
+
+    def install_lg_devmode_renewal(self):
+        """Install the weekly rootless DevMode renewal service and run its first check."""
+        if not self.client:
+            return {'ok': False, 'disconnected': True, 'error': 'Not connected to a TV.',
+                    'output': '[!] Not connected.'}
+        pid_path = shlex.quote(lg_devmode_renewal.PID_PATH)
+        state_path = shlex.quote(lg_devmode_renewal.STATE_PATH)
+        stop_lines = []
+        self._exec(
+            'if [ -s %s ]; then PID=$(cat %s); case "$PID" in \'\'|*[!0-9]*) ;; *) '
+            'kill "$PID" 2>/dev/null || true; sleep 1; echo "Stopped previous renewal process pid=$PID";; esac; fi' %
+            (pid_path, pid_path), stop_lines, timeout=10)
+        result = self._install_webos_package(
+            lg_devmode_renewal.build_ipk,
+            lg_devmode_renewal.APP_ID,
+            lg_devmode_renewal.IPK_NAME,
+            'NEON Developer Mode renewal service (LG)',
+            update=True,
+        )
+        if not result.get('ok'):
+            return result
+        lines = [result.get('output') or '[+] Renewal package installed.']
+        service_path = '/media/developer/apps/usr/palm/services/%s/renew.js' % lg_devmode_renewal.SERVICE_ID
+        command = (
+            'NODE=$(command -v node); [ -n "$NODE" ] || { echo "[!] node not found on TV"; exit 1; }; '
+            'SCRIPT=%s; PIDFILE=%s; STATEFILE=%s; PID=""; '
+            'if [ -s "$PIDFILE" ]; then PID=$(cat "$PIDFILE"); fi; '
+            'case "$PID" in \'\'|*[!0-9]*) PID="";; esac; '
+            'if [ -s "$STATEFILE" ]; then cp "$STATEFILE" "$STATEFILE.previous" 2>/dev/null || true; '
+            'unlink "$STATEFILE" 2>/dev/null || true; fi; '
+            'if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then '
+            'echo "NEON_DEVMODE_ALREADY_RUNNING pid=$PID"; '
+            'else nohup "$NODE" "$SCRIPT" </dev/null >/tmp/neon_devmode_renew_start.log 2>&1 & '
+            'echo "NEON_DEVMODE_START_REQUESTED pid=$!"; fi; '
+            'sleep 9; '
+            'echo NEON_DEVMODE_STATE_BEGIN; cat %s 2>/dev/null; echo NEON_DEVMODE_STATE_END; '
+            'echo NEON_DEVMODE_LOG_BEGIN; tail -n 30 %s 2>/dev/null; echo NEON_DEVMODE_LOG_END; '
+            'echo NEON_DEVMODE_PROCESS_BEGIN; ps | grep -E "[c]om.neon.devmode.renewal|[r]enew.js" || true; '
+            'echo NEON_DEVMODE_PROCESS_END'
+        ) % tuple(shlex.quote(value) for value in (service_path, pid_path, state_path,
+                                                    lg_devmode_renewal.STATE_PATH,
+                                                    lg_devmode_renewal.LOG_PATH))
+        try:
+            status = self._exec(command, lines, timeout=20)
+            if status != 0:
+                return {'ok': False, 'installed': True,
+                        'error': 'Package installed, but the service start request failed.',
+                        'output': '\n'.join(lines)}
+            text = '\n'.join(lines)
+            state_match = re.search(r'NEON_DEVMODE_STATE_BEGIN\s*(.*?)\s*NEON_DEVMODE_STATE_END', text, re.S)
+            state = None
+            if state_match and state_match.group(1).strip():
+                try:
+                    state = json.loads(state_match.group(1))
+                except (ValueError, TypeError):
+                    pass
+            log_match = re.search(r'NEON_DEVMODE_LOG_BEGIN\s*(.*?)\s*NEON_DEVMODE_LOG_END', text, re.S)
+            result['state'] = state
+            result['log'] = log_match.group(1).strip() if log_match else ''
+            result['output'] = text
+            if not state:
+                result.update(ok=False, installed=True,
+                              error='Package installed, but no renewal state was written; check the service log.')
+            return result
+        except Exception as exc:
+            return {'ok': False, 'installed': True, 'error': str(exc),
+                    'output': '\n'.join(lines + ['[!] ' + str(exc)])}
+
+    def remove_lg_devmode_renewal(self):
+        """Remove the weekly Developer Mode renewal service from the LG TV."""
+        if self.client:
+            pid_path = shlex.quote(lg_devmode_renewal.PID_PATH)
+            lines = []
+            self._exec(
+                'if [ -s %s ]; then PID=$(cat %s); case "$PID" in \'\'|*[!0-9]*) ;; *) '
+                'kill "$PID" 2>/dev/null || true; echo "Stopped renewal service pid=$PID";; esac; fi' %
+                (pid_path, pid_path), lines, timeout=10)
+        return self._remove_webos_app(lg_devmode_renewal.APP_ID,
+                                      'NEON Developer Mode renewal service (LG)')
 
     def sync_lg_time(self, persist=True, keep_synced=True, quiet=False):
         """Set the webOS clock from this PC through Developer Mode (no root needed).

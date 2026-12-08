@@ -243,7 +243,7 @@ def test_sync_lg_time_uses_luna_and_writes_only_to_the_temp_dir(tmp_path, monkey
     # The conf the boot service reads is written next to the other helpers.
     conf_path = '/media/developer/temp/neon_clock.conf'
     assert conf_path in uploaded
-    assert '192.168.1.50' in uploaded[conf_path][0]
+    assert uploaded[conf_path][0] == ''
     assert result['hook'] == 'встроенный сервис часов поднимается при каждом включении ТВ'
     assert result['script'] == '/media/developer/temp/neon_timesync.sh'
     assert result['time_source_port'] == 18772
@@ -422,10 +422,12 @@ def test_clock_conf_lists_only_valid_hosts():
 
 def test_clock_service_js_reads_lan_date_and_sets_the_clock():
     js = lg_time_sync.build_clock_service_js('192.168.5.50')
-    assert lg_time_sync.CLOCK_CONF_PATH in js
     assert '"/proc/net/route"' in js
     assert 'headers.date' in js or 'headers && res.headers.date' in js
-    assert 'require("palmbus")' in js
+    assert 'time.cloudflare.com' in js and 'time.google.com' in js
+    assert 'return syncNtp(done)' in js
+    assert '192.168.5.50' not in js
+    assert 'modules = ["palmbus"' in js
     assert 'luna://com.webos.service.systemservice/clock/setTime' in js
     assert '"sdp"' in js and '"manual"' in js
     assert lg_time_sync.CLOCK_LOG_TMP in js and lg_time_sync.CLOCK_LOG_MEDIA in js
@@ -486,7 +488,9 @@ def test_clock_ipk_is_a_real_package_with_launch_on_boot():
     assert services['id'].startswith(lg_time_sync.CLOCK_APP_ID + '.')
     assert services['id'] != lg_time_sync.CLOCK_APP_ID
     assert services['services'][0]['launchOnBoot'] is True
-    assert '192.168.5.50' in files[service + '/clockfix.js'].decode('utf-8')
+    clock_js = files[service + '/clockfix.js'].decode('utf-8')
+    assert 'time.cloudflare.com' in clock_js and 'time.google.com' in clock_js
+    assert '192.168.5.50' not in clock_js
     assert files[service + '/icon.png' if False else base + '/icon.png'][:8] == b'\x89PNG\r\n\x1a\n'
 
 
@@ -505,8 +509,8 @@ def test_install_and_remove_boot_service_go_through_the_package_installer(tmp_pa
         result = api.install_lg_clock_service()
         assert result['ok'] is True
         assert 'Автозапуск часов установлен' in result['output']
-        assert calls == [(lg_time_sync.CLOCK_APP_ID, lg_time_sync.CLOCK_IPK_NAME, len(lg_time_sync.build_clock_fix_ipk('192.168.1.50')))]
-        assert uploaded[lg_time_sync.CLOCK_CONF_PATH][0] == '192.168.1.50\n'
+        assert calls == [(lg_time_sync.CLOCK_APP_ID, lg_time_sync.CLOCK_IPK_NAME, len(lg_time_sync.build_clock_fix_ipk()))]
+        assert uploaded[lg_time_sync.CLOCK_CONF_PATH][0] == ''
         assert uploaded[lg_time_sync.CLOCK_CONF_PATH][1] == 0o644
         assert api._lg_clock_service_installed is True
 
@@ -587,80 +591,75 @@ def test_readme_documents_the_boot_service():
 
 
 @pytest.mark.skipif(shutil.which('node') is None, reason='needs node to run the generated service')
-def test_clock_service_sets_the_clock_from_a_lan_date_header(tmp_path):
-    """End-to-end: the generated service talks HTTP, then palmbus, and logs both."""
-    import http.server
-    import socketserver
-    import sys
+def test_clock_service_sets_time_from_ntp_when_tv_network_changes(tmp_path):
+    import socket
+    import struct
     import threading
     import time as _time
 
-    skew = 3600
-    stamps = {}
+    ntp_server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ntp_server.bind(('127.0.0.1', 0))
+    ntp_port = ntp_server.getsockname()[1]
+    target_epoch = int(_time.time()) + 600
+    stop = threading.Event()
 
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            stamps['date'] = _time.strftime('%a, %d %b %Y %H:%M:%S GMT',
-                                            _time.gmtime(_time.time() + skew))
-            self.send_response_only(200)
-            # Two Date headers on purpose: the service must take the first parseable one.
-            self.send_header('Date', stamps['date'])
-            self.send_header('Date', stamps['date'])
-            self.send_header('Content-Length', '2')
-            self.end_headers()
-            self.wfile.write(b'ok')
+    def serve_ntp():
+        ntp_server.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                request, address = ntp_server.recvfrom(512)
+            except socket.timeout:
+                continue
+            response = bytearray(max(48, len(request)))
+            response[0] = 0x24
+            response[1] = 2
+            response[40:44] = struct.pack('!I', target_epoch + 2208988800)
+            ntp_server.sendto(response, address)
 
-        def log_message(self, *args):
-            pass
-
-    httpd = socketserver.TCPServer(('127.0.0.1', 0), Handler)
-    port = httpd.server_address[1]
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=serve_ntp, daemon=True)
     thread.start()
+    js_path = tmp_path / 'clockfix.js'
+    js_path.write_text(lg_time_sync.build_clock_service_js('', 1), encoding='utf-8')
+    palmbus_dir = tmp_path / 'node_modules'
+    palmbus_dir.mkdir()
+    (palmbus_dir / 'palmbus.js').write_text(
+        "var Emitter = require('events').EventEmitter;\n"
+        "function Handle(n, f) { if (!(this instanceof Handle)) return new Handle(n, f); Emitter.call(this); }\n"
+        "Handle.prototype = Object.create(Emitter.prototype);\n"
+        "Handle.prototype.call = function (uri, payload) {\n"
+        "  var ev = new Emitter(), params = JSON.parse(payload);\n"
+        "  setTimeout(function () { ev.emit('response', { payload: function () {\n"
+        "    return JSON.stringify({ returnValue: !!params.utc, source: params.source, utc: params.utc });\n"
+        "  } }); }, 5);\n"
+        "  return ev;\n"
+        "};\n"
+        "module.exports = { Handle: Handle };\n",
+        encoding='utf-8')
+    log_path = tmp_path / 'boot.log'
+    env = dict(os.environ,
+               NEON_CLOCK_LOG=str(log_path),
+               NEON_CLOCK_NTP_HOSTS='127.0.0.1',
+               NEON_CLOCK_NTP_PORT=str(ntp_port),
+               NODE_PATH=str(tmp_path))
+    proc = subprocess.Popen([shutil.which('node'), str(js_path)], env=env,
+                            cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        js_path = tmp_path / 'clockfix.js'
-        js_path.write_text(lg_time_sync.build_clock_service_js('127.0.0.1', port), encoding='utf-8')
-        palmbus_dir = tmp_path / 'node_modules'
-        palmbus_dir.mkdir()
-        (palmbus_dir / 'palmbus.js').write_text(
-            "var Emitter = require('events').EventEmitter;\n"
-            "function Handle(n, f) { if (!(this instanceof Handle)) return new Handle(n, f); Emitter.call(this); }\n"
-            "Handle.prototype = Object.create(Emitter.prototype);\n"
-            "Handle.prototype.call = function (uri, payload) {\n"
-            "  var ev = new Emitter();\n"
-            "  var params = JSON.parse(payload);\n"
-            "  setTimeout(function () {\n"
-            "    ev.emit('response', { payload: function () {\n"
-            "      return JSON.stringify({ returnValue: !!params.utc, source: params.source, utc: params.utc });\n"
-            "    } });\n"
-            "  }, 5);\n"
-            "  return ev;\n"
-            "};\n"
-            "module.exports = { Handle: Handle };\n",
-            encoding='utf-8')
-        log_path = tmp_path / 'boot.log'
-        env = dict(os.environ,
-                   NEON_CLOCK_CONF=str(tmp_path / 'missing.conf'),
-                   NEON_CLOCK_LOG=str(log_path),
-                   NODE_PATH=str(tmp_path))
-        # The service stays resident on the TV (periodic re-check), so stop it here.
-        proc = subprocess.Popen([shutil.which('node'), str(js_path)], env=env,
-                                cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            _time.sleep(3)
-        finally:
-            proc.terminate()
-            out, err = proc.communicate(timeout=20)
-        text = log_path.read_text(encoding='utf-8')
-        assert proc.returncode is not None, err
+        deadline = _time.time() + 12
+        while _time.time() < deadline:
+            if log_path.exists() and 'setTime[sdp]' in log_path.read_text(encoding='utf-8'):
+                break
+            _time.sleep(0.1)
     finally:
-        httpd.shutdown()
-        httpd.server_close()
+        proc.terminate()
+        proc.communicate(timeout=20)
+        stop.set()
+        ntp_server.close()
 
-    assert 'service started' in text
-    assert '127.0.0.1 -> ' in text
-    assert 'setTime[sdp] -> ' in text and '"returnValue":true' in text
-    assert 'setTime[manual] -> ' in text
+    text = log_path.read_text(encoding='utf-8')
+    assert 'trying NTP on current network' in text
+    assert 'NTP 127.0.0.1 -> ' in text
+    assert 'clock off by' in text and 'setting %d' % target_epoch in text
+    assert 'setTime[sdp]' in text and 'setTime[manual]' in text
 
 
 def test_cli_builder_matches_the_in_app_ipk(tmp_path):
@@ -674,7 +673,7 @@ def test_cli_builder_matches_the_in_app_ipk(tmp_path):
     run = subprocess.run([sys.executable, str(script), str(out), '--host', '192.168.5.1'],
                          capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stderr
-    assert 'time source http://192.168.5.1:80/' in run.stdout
+    assert 'time source: current gateway and NTP' in run.stdout
     assert out.read_bytes() == lg_time_sync.build_clock_fix_ipk('192.168.5.1')
 
     bad = subprocess.run([sys.executable, str(script), str(out), '--host', '192.168.5.1; rm -rf /'],
@@ -700,7 +699,7 @@ def test_install_skips_the_upload_when_the_service_is_already_on_the_tv(tmp_path
         result = api.install_lg_clock_service(pc_host='192.168.5.77')
         assert result['ok'] is True and result['already'] is True
         assert uploads == []
-        assert uploaded[lg_time_sync.CLOCK_CONF_PATH] == '192.168.5.77\n'
+        assert uploaded[lg_time_sync.CLOCK_CONF_PATH] == ''
         assert api._lg_clock_service_installed is True
 
         forced = api.install_lg_clock_service(pc_host='192.168.5.77', force=True)

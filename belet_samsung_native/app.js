@@ -61,7 +61,9 @@
     player: {
       movie: null, movieId: null, seasonId: null, episodeId: null, title: '', subtitle: '',
       sources: [], sourceIndex: 0, startAt: 0, reported: 0, timer: null, osdTimer: null,
-      active: false, ending: false, duration: 0
+      active: false, ending: false, duration: 0, audioPreferenceApplied: false, subtitlePreferenceApplied: false,
+      webOSSubtitleCues: {}, webOSCaptionTracks: [], webOSCaptionTrack: '',
+      webOSFrameRecoveryTimer: null, webOSFrameRecoveryAttempted: false
     },
     login: {
       phone: '', code: '', tempToken: '', methods: [], methodIndex: 0,
@@ -2486,11 +2488,17 @@
     var detail = state.detail;
     var prevMovie = detail && detail.movie;
     var meta = [];
+    var contentTypeId = movie && movie.type_id;
+    var isSeries;
     var posterList = buildRawCandidateList(posterCandidates(movie).concat(posterCandidates(prevMovie)));
     var backdropList = buildRawCandidateList(
       backdropCandidates(movie).concat(posterCandidates(movie)).concat(backdropCandidates(prevMovie)).concat(posterCandidates(prevMovie))
     );
     var watch = Number(movie.watch_time || 0);
+    if ((contentTypeId === null || typeof contentTypeId === 'undefined' || contentTypeId === '') && prevMovie) {
+      contentTypeId = prevMovie.type_id;
+    }
+    isSeries = Number(contentTypeId) === 2;
     detail.movie = movie;
 
     setContentImage($('detailPoster'), posterList);
@@ -2529,10 +2537,17 @@
       $('detailTrailer').classList.add('hidden');
     }
 
-    var seasons = Array.isArray(movie.seasons) ? movie.seasons : [];
+    var seasons = isSeries && Array.isArray(movie.seasons) ? movie.seasons : [];
     detail.seasons = seasons;
-    if (seasons.length || lastEpisodeInfo(movie) || Number(movie.type_id) === 2) {
+    if (isSeries) {
       loadSeasons(movie, seasons);
+    } else {
+      detail.seasonId = null;
+      detail.episodes = [];
+      detail.loadingEpisodes = false;
+      $('episodesSection').classList.add('hidden');
+      clear($('seasonChips'));
+      clear($('episodeList'));
     }
     state.mainFocus = $('detailPlay');
   }
@@ -2806,16 +2821,293 @@
     player.typeId = options.typeId || null;
     player.reported = 0;
     player.ending = false;
+    player.audioPreferenceApplied = false;
+    player.subtitlePreferenceApplied = false;
+    player.webOSSubtitleCues = {};
+    player.webOSCaptionTracks = [];
+    player.webOSCaptionTrack = '';
+    player.webOSFrameRecoveryAttempted = false;
+    player.webOSCaptionTracks = [];
+    player.webOSCaptionTrack = '';
     try { if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur(); } catch (e) {}
     $('playerTitle').textContent = player.title;
     $('playerSubtitle').textContent = player.subtitle;
     $('playerBadge').textContent = '';
+    $('playerCaptions').textContent = '';
+    setHidden($('playerCaptions'), true);
     setHidden($('playerStatus'), true);
     setHidden($('playerSpinner'), false);
     avplaySurface(false);
     showOsd(true);
     try { $('video').pause(); } catch (e) {}
     try { $('video').removeAttribute('src'); $('video').load(); } catch (e) {}
+  }
+
+  function playerTracks(kind) {
+    var player = state.player;
+    var video = $('video');
+    var source = 'native';
+    var list = null;
+    var out = [];
+    var i;
+    if (player.engine === 'hls' && player.hls) {
+      list = kind === 'audio' ? player.hls.audioTracks : player.hls.subtitleTracks;
+      if (list && list.length) source = 'hls';
+      else list = kind === 'audio' ? video.audioTracks : video.textTracks;
+    } else if (player.engine === 'native') {
+      list = kind === 'audio' ? video.audioTracks : video.textTracks;
+    }
+    if (list) {
+      for (i = 0; i < list.length; i += 1) {
+        var track = list[i];
+        var language = String(track.lang || track.language ||
+          (track.attrs && track.attrs.LANGUAGE) || '').replace(/^\s+|\s+$/g, '');
+        var name = String(track.name || track.label || '').replace(/^\s+|\s+$/g, '');
+        var key = String(language || name || track.id || i).toLowerCase();
+        var label = name && language && name.toLowerCase() !== language.toLowerCase()
+          ? name + ' · ' + language : (name || language || ('Дорожка ' + (i + 1)));
+        out.push({ index: out.length, engineIndex: i, key: key, label: label, source: source, track: track });
+      }
+    }
+    if (kind === 'subtitle' && window.__beletWebOS) {
+      for (i = 0; i < player.webOSCaptionTracks.length; i += 1) {
+        track = player.webOSCaptionTracks[i];
+        out.push({
+          index: out.length,
+          engineIndex: -1,
+          key: 'caption:' + track.id,
+          label: track.label || track.id,
+          source: 'webos-captions',
+          track: track
+        });
+      }
+    }
+    return out;
+  }
+
+  function selectedPlayerTrack(kind, tracks) {
+    var player = state.player;
+    var video = $('video');
+    var i;
+    if (kind === 'subtitle' && player.webOSCaptionTrack) {
+      for (i = 0; i < tracks.length; i += 1) {
+        if (tracks[i].source === 'webos-captions' && tracks[i].key === player.webOSCaptionTrack) return i;
+      }
+    }
+    if (player.engine === 'hls' && player.hls && tracks.length && tracks[0].source === 'hls') {
+      i = Number(kind === 'audio' ? player.hls.audioTrack : player.hls.subtitleTrack);
+      if (isFinite(i) && i >= 0) {
+        for (var selectedIndex = 0; selectedIndex < tracks.length; selectedIndex += 1) {
+          if (tracks[selectedIndex].source === 'hls' && tracks[selectedIndex].engineIndex === i) return selectedIndex;
+        }
+      }
+      if (kind === 'audio' && i < 0) return -1;
+      if (kind === 'subtitle' && i < 0) return -1;
+    }
+    for (i = 0; i < tracks.length; i += 1) {
+      if (kind === 'audio' && tracks[i].track.enabled) return i;
+      if (kind === 'subtitle' && tracks[i].track.mode === 'showing') return i;
+    }
+    return -1;
+  }
+
+  function playerTrackPreference(kind) {
+    try { return localStorage.getItem('belet.player.' + kind) || ''; }
+    catch (e) { return ''; }
+  }
+
+  function savePlayerTrackPreference(kind, value) {
+    try {
+      if (value) localStorage.setItem('belet.player.' + kind, value);
+      else localStorage.removeItem('belet.player.' + kind);
+    } catch (e) {}
+  }
+
+  function applyPlayerTrack(kind, index, key, source) {
+    var player = state.player;
+    var tracks = playerTracks(kind);
+    var i;
+    if (kind === 'audio') {
+      if (source === 'hls' && player.hls) player.hls.audioTrack = index < 0 ? -1 : tracks[index].engineIndex;
+      else if (index >= 0 && tracks[index]) {
+        for (i = 0; i < tracks.length; i += 1) tracks[i].track.enabled = (i === index);
+      }
+      savePlayerTrackPreference('audio', index < 0 ? '' : key);
+    } else if (index < 0) {
+      player.webOSCaptionTrack = '';
+      if (player.hls) {
+        player.hls.subtitleTrack = -1;
+        player.hls.subtitleDisplay = false;
+      }
+      for (i = 0; i < tracks.length; i += 1) {
+        if (tracks[i].source === 'native' && tracks[i].track) tracks[i].track.mode = 'disabled';
+      }
+      savePlayerTrackPreference('subtitle', 'none');
+    } else if (source === 'hls' && player.hls) {
+      player.webOSCaptionTrack = '';
+      player.hls.subtitleTrack = tracks[index].engineIndex;
+      player.hls.subtitleDisplay = true;
+      savePlayerTrackPreference('subtitle', key);
+    } else if (source === 'webos-captions') {
+      player.webOSCaptionTrack = key;
+      if (player.hls) {
+        player.hls.subtitleTrack = -1;
+        player.hls.subtitleDisplay = false;
+      }
+      savePlayerTrackPreference('subtitle', key);
+    } else {
+      player.webOSCaptionTrack = '';
+      for (i = 0; i < tracks.length; i += 1) tracks[i].track.mode = (i === index) ? 'showing' : 'disabled';
+      savePlayerTrackPreference('subtitle', key);
+    }
+    updatePlayerTrackButtons();
+    showOsd(true);
+  }
+
+  function applyStoredPlayerTrackPreference(kind) {
+    var player = state.player;
+    var tracks = playerTracks(kind);
+    var pref = playerTrackPreference(kind);
+    var appliedKey = kind === 'audio' ? 'audioPreferenceApplied' : 'subtitlePreferenceApplied';
+    var i;
+    if (player[appliedKey] || !tracks.length) return;
+    player[appliedKey] = true;
+    if (kind === 'subtitle' && (!pref || pref === 'none')) {
+      applyPlayerTrack('subtitle', -1, '', tracks[0].source);
+      return;
+    }
+    if (!pref) return;
+    for (i = 0; i < tracks.length; i += 1) {
+      if (tracks[i].key === pref) {
+        applyPlayerTrack(kind, i, tracks[i].key, tracks[i].source);
+        return;
+      }
+    }
+  }
+
+  function updatePlayerTrackButtons() {
+    var audioButton = $('playerAudioTracks');
+    var subtitleButton = $('playerSubtitleTracks');
+    var audioTracks = playerTracks('audio');
+    var subtitleTracks = playerTracks('subtitle');
+    var audioIndex = selectedPlayerTrack('audio', audioTracks);
+    var subtitleIndex = selectedPlayerTrack('subtitle', subtitleTracks);
+    audioButton.disabled = !audioTracks.length;
+    subtitleButton.disabled = !subtitleTracks.length;
+    audioButton.textContent = '♫ Аудио · ' + (audioIndex < 0 ? 'Авто' : audioTracks[audioIndex].label);
+    subtitleButton.textContent = 'CC Субтитры · ' +
+      (subtitleIndex < 0 ? (subtitleTracks.length ? 'Выкл.' : 'Нет дорожек') : subtitleTracks[subtitleIndex].label);
+    subtitleButton.disabled = !subtitleTracks.length;
+    syncWebOSCaptions();
+  }
+
+  function syncWebOSCaptions() {
+    var node = $('playerCaptions');
+    var video = $('video');
+    var player = state.player;
+    var tracks = video && video.textTracks;
+    var lines = [];
+    var trackCount = tracks ? tracks.length : 0;
+    var cues;
+    var i, j, text;
+    if (!node) return;
+    if (!window.__beletWebOS || player.engine !== 'hls' || !player.hls ||
+        (player.hls.subtitleTrack < 0 && !player.webOSCaptionTrack)) {
+      node.textContent = '';
+      setHidden(node, true);
+      return;
+    }
+    var selectedCueKey = player.webOSCaptionTrack
+      ? 'captions:' + player.webOSCaptionTrack.substring(8)
+      : 'subtitles' + player.hls.subtitleTrack;
+    var selectedCues = player.webOSSubtitleCues[selectedCueKey] || [];
+    var currentTime = Number(video.currentTime) || 0;
+    for (i = 0; i < selectedCues.length; i += 1) {
+      if (selectedCues[i].startTime <= currentTime && selectedCues[i].endTime >= currentTime) {
+        text = String(selectedCues[i].text || selectedCues[i].textContent || '')
+          .replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ');
+        if (text) lines.push(text);
+      }
+    }
+    for (i = 0; i < trackCount; i += 1) {
+      if (tracks[i].mode === 'disabled') continue;
+      cues = tracks[i].activeCues;
+      if (!lines.length && cues) {
+        for (j = 0; j < cues.length; j += 1) {
+          text = String(cues[j].text || cues[j].textContent || '').replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ');
+          if (text) lines.push(text);
+        }
+      }
+      if (tracks[i].mode === 'showing') tracks[i].mode = 'hidden';
+    }
+    node.textContent = lines.join('\n');
+    setHidden(node, !lines.length);
+  }
+
+  function storeWebOSSubtitleCues(cueKey, incomingCues) {
+    var player = state.player;
+    var currentTime = Number($('video').currentTime) || 0;
+    var oldestTime = Math.max(0, currentTime - 60);
+    var newestTime = currentTime + 300;
+    var candidates = (player.webOSSubtitleCues[cueKey] || []).concat(incomingCues || []);
+    var merged = [];
+    var seen = {};
+    var i, cue, startTime, endTime, text, signature;
+    for (i = 0; i < candidates.length; i += 1) {
+      cue = candidates[i];
+      if (!cue) continue;
+      startTime = Number(cue.startTime);
+      endTime = Number(cue.endTime);
+      if (!isFinite(startTime) || !isFinite(endTime) || endTime < oldestTime || startTime > newestTime) continue;
+      text = String(cue.text || cue.textContent || '');
+      signature = JSON.stringify([startTime, endTime, text]);
+      if (seen[signature]) continue;
+      seen[signature] = true;
+      merged.push(cue);
+    }
+    merged.sort(function (left, right) { return left.startTime - right.startTime; });
+    if (merged.length > 1000) merged = merged.slice(merged.length - 1000);
+    player.webOSSubtitleCues[cueKey] = merged;
+  }
+
+  function openPlayerTrackSelector(kind) {
+    var button = $(kind === 'audio' ? 'playerAudioTracks' : 'playerSubtitleTracks');
+    var tracks = playerTracks(kind);
+    var selected = selectedPlayerTrack(kind, tracks);
+    var actions = [];
+    var i;
+    if (!tracks.length) {
+      toast(kind === 'audio' ? 'В потоке нет отдельных аудиодорожек' : 'В потоке нет дорожек субтитров', 2400);
+      return;
+    }
+    state.mainFocus = button;
+    if (kind === 'audio' && tracks[0].source === 'hls') {
+      actions.push({
+        label: (selected < 0 ? '✓ ' : '') + 'Авто',
+        onSelect: function () { applyPlayerTrack('audio', -1, '', 'hls'); }
+      });
+    }
+    if (kind === 'subtitle') {
+      actions.push({
+        label: (selected < 0 ? '✓ ' : '') + 'Выкл.',
+        onSelect: function () { applyPlayerTrack('subtitle', -1, '', tracks[0].source); }
+      });
+    }
+    for (i = 0; i < tracks.length; i += 1) {
+      (function (track, index) {
+        actions.push({
+          label: (selected === index ? '✓ ' : '') + track.label,
+          onSelect: function () { applyPlayerTrack(kind, index, track.key, track.source); }
+        });
+      }(tracks[i], i));
+    }
+    dialog(kind === 'audio' ? 'Аудиодорожка' : 'Субтитры', 'Выберите дорожку воспроизведения.', actions);
+  }
+
+  function focusPlayerTrack(kind) {
+    var button = $(kind === 'audio' ? 'playerAudioTracks' : 'playerSubtitleTracks');
+    showOsd(true);
+    if (button && !button.disabled) button.focus();
   }
 
   function startSources(sources, options, meta) {
@@ -2841,6 +3133,9 @@
       window.Belet.newPlayerSession(player.beletSessionId);
     }
     player.chunkLengths = {};
+    player.audioPreferenceApplied = false;
+    player.subtitlePreferenceApplied = false;
+    player.webOSSubtitleCues = {};
     player.sourceIndex = 0;
     player.strategyIndex = 0;
     player.failed = false;
@@ -2877,6 +3172,7 @@
     player.engine = strategies[player.strategyIndex];
     player.started = false;
     $('playerBadge').textContent = (source.quality || 'HLS') + ' · ' + engineLabel(player.engine);
+    updatePlayerTrackButtons();
     setHidden($('playerSpinner'), false);
     setHidden($('playerStatus'), true);
     armWatchdog();
@@ -2930,12 +3226,53 @@
     setHidden($('playerSpinner'), true);
     setHidden($('playerStatus'), true);
     hideOsdSoon();
+    scheduleWebOSFrameRecovery();
+  }
+
+  function hlsHasVideoTrack(hls) {
+    var levels = hls && hls.levels ? hls.levels : [];
+    var i;
+    var codecs;
+    for (i = 0; i < levels.length; i += 1) {
+      if (levels[i].videoCodec) return true;
+      codecs = String((levels[i].attrs && levels[i].attrs.CODECS) || levels[i].codecs || '');
+      if (/(?:avc1|avc3|hvc1|hev1|vp09|vp9|av01|mp4v|theora)/i.test(codecs)) return true;
+    }
+    return false;
+  }
+
+  function scheduleWebOSFrameRecovery() {
+    var player = state.player;
+    var video = $('video');
+    var startTime = Number(video.currentTime) || 0;
+    if (!window.__beletWebOS || player.engine !== 'hls' || player.webOSFrameRecoveryAttempted ||
+        !hlsHasVideoTrack(player.hls)) return;
+    if (player.webOSFrameRecoveryTimer) clearTimeout(player.webOSFrameRecoveryTimer);
+    player.webOSFrameRecoveryTimer = setTimeout(function () {
+      var currentTime;
+      var targetTime;
+      var duration;
+      player.webOSFrameRecoveryTimer = null;
+      if (!player.active || player.engine !== 'hls' || !player.hls || video.paused) return;
+      currentTime = Number(video.currentTime);
+      if (!isFinite(currentTime) || currentTime < startTime + 0.15) return;
+      targetTime = currentTime + 0.1;
+      duration = Number(video.duration);
+      if (isFinite(duration) && duration > 0 && targetTime >= duration) targetTime = currentTime - 0.1;
+      if (targetTime <= currentTime || targetTime < 0) return;
+      player.webOSFrameRecoveryAttempted = true;
+      try { video.currentTime = targetTime; }
+      catch (e) { player.webOSFrameRecoveryAttempted = false; }
+    }, 1800);
   }
 
   function attachVideoEvents() {
     var video = $('video');
     video.onloadedmetadata = function () {
       var startAt = state.player.startAt;
+      applyStoredPlayerTrackPreference('audio');
+      applyStoredPlayerTrackPreference('subtitle');
+      updatePlayerTrackButtons();
       if (startAt > 5 && isFinite(video.duration) && startAt < video.duration - 20) {
         try { video.currentTime = startAt; } catch (e) {}
         toast('Продолжаем с ' + formatTime(startAt), 2600);
@@ -3039,6 +3376,7 @@
       fragmentLoader = beletHlsLoaderClass(null, true);
       hls = new window.Hls({
         enableWorker: false,
+        renderTextTracksNatively: !window.__beletWebOS,
         lowLatencyMode: false,
         backBufferLength: 10,
         maxBufferLength: 30,
@@ -3059,6 +3397,82 @@
     }
     player.hls = hls;
     attachVideoEvents();
+    if (window.Hls.Events.AUDIO_TRACKS_UPDATED) {
+      hls.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, function () {
+        applyStoredPlayerTrackPreference('audio');
+        updatePlayerTrackButtons();
+      });
+    }
+    if (window.Hls.Events.SUBTITLE_TRACKS_UPDATED) {
+      hls.on(window.Hls.Events.SUBTITLE_TRACKS_UPDATED, function () {
+        applyStoredPlayerTrackPreference('subtitle');
+        updatePlayerTrackButtons();
+      });
+    }
+    ['SUBTITLE_TRACKS_CLEARED', 'SUBTITLE_TRACK_LOADED']
+      .forEach(function (eventName) {
+        if (!window.Hls.Events[eventName]) return;
+        hls.on(window.Hls.Events[eventName], function () {
+          applyStoredPlayerTrackPreference('subtitle');
+          updatePlayerTrackButtons();
+          syncWebOSCaptions();
+        });
+      });
+    if (window.Hls.Events.NON_NATIVE_TEXT_TRACKS_FOUND) {
+      hls.on(window.Hls.Events.NON_NATIVE_TEXT_TRACKS_FOUND, function (event, data) {
+        var found = data && data.tracks ? data.tracks : [];
+        var added = false;
+        var i, track, id, exists;
+        if (window.__beletWebOS) {
+          for (i = 0; i < found.length; i += 1) {
+            track = found[i];
+            if (!track || track.kind !== 'captions') continue;
+            id = String(track._id || track.id || track.label || '');
+            if (!id) continue;
+            exists = player.webOSCaptionTracks.some(function (item) { return item.id === id; });
+            if (!exists) {
+              player.webOSCaptionTracks.push({ id: id, label: String(track.label || id) });
+              added = true;
+            }
+          }
+        }
+        if (added && player.hls.subtitleTrack < 0 && !player.webOSCaptionTrack) {
+          player.subtitlePreferenceApplied = false;
+          applyStoredPlayerTrackPreference('subtitle');
+        }
+        updatePlayerTrackButtons();
+      });
+    }
+    if (window.Hls.Events.AUDIO_TRACK_SWITCHED) {
+      hls.on(window.Hls.Events.AUDIO_TRACK_SWITCHED, updatePlayerTrackButtons);
+    }
+    if (window.Hls.Events.SUBTITLE_TRACK_SWITCH) {
+      hls.on(window.Hls.Events.SUBTITLE_TRACK_SWITCH, updatePlayerTrackButtons);
+    }
+    if (window.Hls.Events.CUES_PARSED) {
+      hls.on(window.Hls.Events.CUES_PARSED, function (event, data) {
+        if (window.__beletWebOS && data && data.track &&
+            (data.type === 'subtitles' || data.type === 'captions')) {
+          var cueKey = String(data.track);
+          var tracks = player.hls && player.hls.subtitleTracks ? player.hls.subtitleTracks : [];
+          var cueIndex;
+          if (data.type === 'captions') {
+            cueKey = 'captions:' + cueKey;
+          } else if (cueKey === 'default') {
+            for (cueIndex = 0; cueIndex < tracks.length; cueIndex += 1) {
+              if (tracks[cueIndex].default) { cueKey = 'subtitles' + cueIndex; break; }
+            }
+            if (cueKey === 'default' && player.hls.subtitleTrack >= 0) {
+              cueKey = 'subtitles' + player.hls.subtitleTrack;
+            }
+          } else if (cueKey.indexOf('subtitles') !== 0) {
+            cueKey = 'subtitles' + cueKey;
+          }
+          storeWebOSSubtitleCues(cueKey, data.cues || []);
+        }
+        syncWebOSCaptions();
+      });
+    }
     hls.on(window.Hls.Events.ERROR, function (event, data) {
       if (!data || !data.fatal) return;
       var status = data.response && data.response.code ? data.response.code : 0;
@@ -3103,7 +3517,12 @@
        * manifest intact so HLS.js resolves its relative playlist/segment paths. */
       hls.loadSource(source.url);
     });
-    hls.on(window.Hls.Events.MANIFEST_PARSED, function () { playVideoElement(); });
+    hls.on(window.Hls.Events.MANIFEST_PARSED, function () {
+      applyStoredPlayerTrackPreference('audio');
+      applyStoredPlayerTrackPreference('subtitle');
+      updatePlayerTrackButtons();
+      playVideoElement();
+    });
     try {
       hls.attachMedia(video);
     } catch (e) {
@@ -3249,6 +3668,10 @@
   function teardownEngine() {
     var player = state.player;
     var video = $('video');
+    if (player.webOSFrameRecoveryTimer) {
+      clearTimeout(player.webOSFrameRecoveryTimer);
+      player.webOSFrameRecoveryTimer = null;
+    }
     stopAvplayTicker();
     if (player.hls) {
       try { player.hls.destroy(); } catch (e) {}
@@ -3420,6 +3843,7 @@
     disarmWatchdog();
     teardownEngine();
     showOsd(false);
+    syncWebOSCaptions();
   }
 
   /* ── profile & diagnostics ────────────────────────────────────────── */
@@ -3697,7 +4121,15 @@
   function handlePlayerKey(key) {
     var player = state.player;
     var paused = playbackNow().paused;
+    var active = doc.activeElement;
+    var audioButton = $('playerAudioTracks');
+    var subtitleButton = $('playerSubtitleTracks');
+    var focusedTrackButton = active === audioButton || active === subtitleButton;
     if (key === KEYS.OK) {
+      if (focusedTrackButton && active.onclick) {
+        active.onclick();
+        return true;
+      }
       // After a failed start, OK retries every engine/source combination once more.
       if (player.failed) {
         player.failed = false;
@@ -3711,9 +4143,10 @@
       togglePlayback();
       return true;
     }
+    if (key === KEYS.UP) { focusPlayerTrack('audio'); return true; }
+    if (key === KEYS.DOWN) { focusPlayerTrack('subtitle'); return true; }
     if (key === KEYS.LEFT || key === KEYS.REWIND) { seek(-10); return true; }
     if (key === KEYS.RIGHT || key === KEYS.FORWARD) { seek(10); return true; }
-    if (key === KEYS.UP || key === KEYS.DOWN) { showOsd(true); return true; }
     if (key === KEYS.PLAY) {
       if (paused) togglePlayback();
       return true;
@@ -3857,6 +4290,8 @@
 
     $('detailPlay').onclick = playMovieOrResume;
     $('detailFav').onclick = toggleFavorite;
+    $('playerAudioTracks').onclick = function () { openPlayerTrackSelector('audio'); };
+    $('playerSubtitleTracks').onclick = function () { openPlayerTrackSelector('subtitle'); };
 
     $('profileRefresh').onclick = function () { loadProfile(0); };
     $('profileFavorites').onclick = openFavorites;
@@ -3876,6 +4311,7 @@
     };
 
     on($('video'), 'timeupdate', updateProgress);
+    on($('video'), 'timeupdate', syncWebOSCaptions);
     on($('video'), 'progress', updateProgress);
     on($('video'), 'pause', function () {
       if (state.player.engine !== 'avplay') { showOsd(true); reportProgress(); }
