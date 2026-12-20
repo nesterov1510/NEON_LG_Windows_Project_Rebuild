@@ -87,6 +87,11 @@ from alemtv_app import (
     ALEMTV_APP_ID,
     ALEMTV_DEFAULT_PORTAL,
     ALEMTV_PKG_ID,
+    ALEMTV_SAMSUNG_APP_ID,
+    ALEMTV_SAMSUNG_APP_NAME,
+    ALEMTV_SAMSUNG_DISPLAY_NAME,
+    ALEMTV_SAMSUNG_PKG_ID,
+    ALEMTV_SAMSUNG_VERSION,
     ALEMTV_VIDAA_ID,
     ALEMTV_WEBOS_ID,
     build_alemtv_ipk,
@@ -5939,9 +5944,11 @@ class Api:
         clean_url = self._normalize_portal_url(target_url)
         return build_alemtv_wgt(
             target_url=clean_url,
-            pkg_id=ALEMTV_PKG_ID,
-            app_name='AlemTV',
+            pkg_id=ALEMTV_SAMSUNG_PKG_ID,
+            app_name=ALEMTV_SAMSUNG_APP_NAME,
             icon_bytes=self._alemtv_wgt_icon(),
+            version=ALEMTV_SAMSUNG_VERSION,
+            display_name=ALEMTV_SAMSUNG_DISPLAY_NAME,
         )
 
     def install_samsung_alemtv(self, ip=None, target_url=ALEMTV_DEFAULT_PORTAL, cert_mode='auto', _callback=False):
@@ -5951,8 +5958,8 @@ class Api:
             return {'ok': False, 'error': str(exc)}
 
         clean_url = self._normalize_portal_url(target_url)
-        pkg_id = msb_callback.SAMSUNG_PKG_ID if _callback else ALEMTV_PKG_ID
-        app_id = msb_callback.SAMSUNG_APP_ID if _callback else ALEMTV_APP_ID
+        pkg_id = msb_callback.SAMSUNG_PKG_ID if _callback else ALEMTV_SAMSUNG_PKG_ID
+        app_id = msb_callback.SAMSUNG_APP_ID if _callback else ALEMTV_SAMSUNG_APP_ID
         app_name = "MSB Callback" if _callback else "Alem TV"
         pc_ip = _tizen_local_ip(clean_ip)
         cert_mgr = self._samsung_cert_manager()
@@ -6139,11 +6146,11 @@ class Api:
             return {'ok': False, 'error': str(exc)}
         try:
             with SdbClient(clean_ip, timeout=10.0) as sdb:
-                reply = sdb.launch_app(ALEMTV_APP_ID)
+                reply = sdb.launch_app(ALEMTV_SAMSUNG_APP_ID)
             return {
                 'ok': True,
-                'app_id': ALEMTV_APP_ID,
-                'output': f'[+] Launched Alem TV ({ALEMTV_APP_ID}): {reply}',
+                'app_id': ALEMTV_SAMSUNG_APP_ID,
+                'output': f'[+] Launched Alem TV ({ALEMTV_SAMSUNG_APP_ID}): {reply}',
             }
         except Exception as exc:
             return {'ok': False, 'error': str(exc), 'output': f'[!] Launch failed: {exc}'}
@@ -6155,11 +6162,11 @@ class Api:
             return {'ok': False, 'error': str(exc)}
         try:
             with SdbClient(clean_ip, timeout=10.0) as sdb:
-                reply = sdb.uninstall_app(ALEMTV_PKG_ID)
+                reply = sdb.uninstall_app(ALEMTV_SAMSUNG_PKG_ID)
             return {
                 'ok': True,
-                'pkg_id': ALEMTV_PKG_ID,
-                'output': f'[+] Removed Alem TV ({ALEMTV_PKG_ID}): {reply.strip() or "done"}',
+                'pkg_id': ALEMTV_SAMSUNG_PKG_ID,
+                'output': f'[+] Removed Alem TV ({ALEMTV_SAMSUNG_PKG_ID}): {reply.strip() or "done"}',
             }
         except Exception as exc:
             return {'ok': False, 'error': str(exc), 'output': f'[!] Uninstall failed: {exc}'}

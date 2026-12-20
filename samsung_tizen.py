@@ -40,8 +40,8 @@ BELET_PKG_ID = 'BeletTV001'
 BELET_APP_ID = 'BeletTV001.Belet'
 BELET_URL = 'https://belet.tm/'
 
-ALEMTV_PKG_ID = 'AlemTV0001'
-ALEMTV_APP_ID = 'AlemTV0001.AlemTV'
+ALEMTV_PKG_ID = 'AlemTV0002'
+ALEMTV_APP_ID = 'AlemTV0002.AlemTVClient'
 ALEMTV_URL = 'http://telecom.alemtv.tm/'
 
 # Samsung VD & Tizen official endpoints

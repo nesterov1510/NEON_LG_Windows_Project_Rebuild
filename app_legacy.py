@@ -5786,7 +5786,7 @@ class NeonWindow(QMainWindow):
             )
             return
         portal = self.sam_alem_portal_combo.currentData() or ALEMTV_DEFAULT_PORTAL
-        self.log(f'$ sdb {ip}:26101 install AlemTV0001.wgt ({portal})')
+        self.log(f'$ sdb {ip}:26101 install AlemTV0002.wgt ({portal})')
 
         def done(r):
             if r.get('ok'):
@@ -5807,7 +5807,7 @@ class NeonWindow(QMainWindow):
                 'warn',
             )
             return
-        self.log(f'$ sdb {ip}:26101 0 was_execute AlemTV0001.AlemTV')
+        self.log(f'$ sdb {ip}:26101 0 was_execute AlemTV0002.AlemTV')
 
         def done(r):
             if r.get('ok'):
@@ -5829,9 +5829,9 @@ class NeonWindow(QMainWindow):
             )
             return
         body = (
-            'Удалить приложение Alem TV (AlemTV0001) с Samsung ТВ?'
+            'Удалить приложение Alem TV (AlemTV0002) с Samsung ТВ?'
             if self.lang == 'ru'
-            else 'Uninstall Alem TV (AlemTV0001) from Samsung TV?'
+            else 'Uninstall Alem TV (AlemTV0002) from Samsung TV?'
         )
         dlg = ConfirmDialog(
             self,
@@ -5843,7 +5843,7 @@ class NeonWindow(QMainWindow):
         )
         if dlg.exec_() != ConfirmDialog.Accepted:
             return
-        self.log(f'$ sdb {ip}:26101 0 vd_appuninstall AlemTV0001')
+        self.log(f'$ sdb {ip}:26101 0 vd_appuninstall AlemTV0002')
 
         def done(r):
             if r.get('ok'):

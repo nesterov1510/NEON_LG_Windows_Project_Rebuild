@@ -5,7 +5,7 @@ Provides:
   with EPG, Flussonic stream URL builder, AresCipher (RSA-1024 + AES-128-CBC),
   D-pad spatial navigation, Player OSD, Timeshift, Channel list, and Settings.
 - LG webOS .ipk builder (tm.alemtv.webos.ipk).
-- Samsung Tizen .wgt builder (AlemTV0001.wgt) with W3C XML-DSig signature support.
+- Samsung Tizen .wgt builder (AlemTV0002.wgt) with W3C XML-DSig signature support.
 """
 
 import base64
@@ -22,6 +22,14 @@ from xml.sax.saxutils import escape as xml_escape
 ALEMTV_WEBOS_ID = 'tm.alemtv.webos'
 ALEMTV_PKG_ID = 'AlemTV0001'
 ALEMTV_APP_ID = 'AlemTV0001.AlemTV'
+# Separate Samsung client (fresh package/storage, like BeletFilm1 vs BeletTV001).
+# A new package ID starts with clean localStorage, so a stale terminal binding
+# left in AlemTV0001 (JSON-RPC -32002 "not found") cannot follow the user.
+ALEMTV_SAMSUNG_PKG_ID = 'AlemTV0002'
+ALEMTV_SAMSUNG_APP_ID = 'AlemTV0002.AlemTVClient'
+ALEMTV_SAMSUNG_APP_NAME = 'AlemTVClient'
+ALEMTV_SAMSUNG_DISPLAY_NAME = 'Alem TV Samsung'
+ALEMTV_SAMSUNG_VERSION = '2.0.0'
 ALEMTV_VIDAA_ID = 'tmalemtvvidaa'
 ALEMTV_DEFAULT_PORTAL = 'http://iptv.tmalem.tv'
 
@@ -2326,24 +2334,50 @@ __TV_SIGN_OUT_JS__  // Settings Screen
     var enteredMac = enteredHex ? formatMacValue(enteredHex) : "";
     if (macInput) macInput.value = enteredMac;
     var storedMac = enteredMac || getStoredMac();
-    jsonRpc("register_terminal", {
-      username: u,
-      password: p,
-      macaddr: storedMac,
-      create_macaddr: !storedMac,
-      require_session: true,
-      require_user_id: true,
-      terminal_type: "smarttv",
-      firmware_version: "2.0 (SmartTV)"
-    }, true, function(err, res) {
-      if (err || res === false || !res || !res.session_id) {
-        if (errMsg) errMsg.textContent = friendlyLoginError(err);
-        return;
-      }
+
+    // Samsung -32002 fix: a stored/entered MAC that the server does not know
+    // must never be resent. Drop the binding, clear the field and let the
+    // server assign a fresh MAC (macaddr:null + create_macaddr:true).
+    function sendRegister(macToUse, allowRetry) {
+      jsonRpc("register_terminal", {
+        username: u,
+        password: p,
+        macaddr: macToUse || null,
+        create_macaddr: !macToUse,
+        require_session: true,
+        require_user_id: true,
+        terminal_type: "smarttv",
+        firmware_version: "2.0 (SmartTV)"
+      }, true, function(err, res) {
+        if (macToUse && allowRetry && isTerminalNotFound(err)) {
+          localStorage.removeItem("alem_mac");
+          localStorage.removeItem("alem_sid");
+          currentMac = null;
+          if (macInput) macInput.value = "";
+          if (errMsg) errMsg.textContent = "Сохранённый MAC не найден на сервере, регистрирую новый терминал...";
+          sendRegister(null, false);
+          return;
+        }
+        if (err || res === false || !res || !res.session_id) {
+          if (isTerminalNotFound(err)) {
+            localStorage.removeItem("alem_mac");
+            localStorage.removeItem("alem_sid");
+            currentMac = null;
+            if (macInput) macInput.value = "";
+          }
+          if (errMsg) errMsg.textContent = friendlyLoginError(err);
+          return;
+        }
+        onRegistered(res, macToUse);
+      });
+    }
+
+    function onRegistered(res, macUsed) {
       sessionId = res.session_id;
       localStorage.setItem("alem_sid", sessionId);
-      if (res.macaddr || storedMac) {
-        currentMac = res.macaddr || storedMac;
+      var boundMac = res.macaddr || macUsed || null;
+      if (boundMac) {
+        currentMac = boundMac;
         localStorage.setItem("alem_mac", currentMac);
       }
       closeLoginModal();
@@ -2372,7 +2406,9 @@ __TV_SIGN_OUT_JS__  // Settings Screen
         showBootError("Сервер " + currentPortal.replace(/^https?:\/\//, "") + ": " + detail);
         showLoginModal();
       });
-    });
+    }
+
+    sendRegister(storedMac, true);
   };
 
   window.applyCustomPortal = function() {
@@ -3109,7 +3145,7 @@ def build_alemtv_ipk(target_url=ALEMTV_DEFAULT_PORTAL, icon_bytes=None, large_ic
     ipk_buf.write(_ar_member('data.tar.gz', data_targz, mtime))
     return ipk_buf.getvalue()
 
-def build_alemtv_wgt(target_url=ALEMTV_DEFAULT_PORTAL, pkg_id=ALEMTV_PKG_ID, app_name='AlemTV', icon_bytes=None, large_icon_bytes=None, splash_bytes=None):
+def build_alemtv_wgt(target_url=ALEMTV_DEFAULT_PORTAL, pkg_id=ALEMTV_PKG_ID, app_name='AlemTV', icon_bytes=None, large_icon_bytes=None, splash_bytes=None, version='1.0.4', display_name=None):
     """Build an unsigned Samsung Tizen .wgt package for Alem TV."""
     if not re.fullmatch(r'[A-Za-z0-9]{10}', str(pkg_id)):
         raise ValueError(f'Tizen package ID must be exactly 10 alphanumeric chars, got {pkg_id!r}')
@@ -3117,7 +3153,8 @@ def build_alemtv_wgt(target_url=ALEMTV_DEFAULT_PORTAL, pkg_id=ALEMTV_PKG_ID, app
     app_id = f'{pkg_id}.{app_name}'
     safe_app_id = xml_escape(app_id, {'"': '&quot;'})
     safe_pkg = xml_escape(str(pkg_id), {'"': '&quot;'})
-    safe_app_name = xml_escape(str(app_name or 'AlemTV'))
+    safe_app_name = xml_escape(str(display_name or app_name or 'AlemTV'))
+    safe_version = xml_escape(str(version or '1.0.4'), {'"': '&quot;'})
 
     assets = get_alemtv_assets()
     icon_bytes = icon_bytes or assets.get('large_icon') or assets.get('icon')
@@ -3132,7 +3169,7 @@ def build_alemtv_wgt(target_url=ALEMTV_DEFAULT_PORTAL, pkg_id=ALEMTV_PKG_ID, app
         '<widget xmlns="http://www.w3.org/ns/widgets"\n'
         '        xmlns:tizen="http://tizen.org/ns/widgets"\n'
         f'        id="http://yourdomain/{safe_pkg}"\n'
-        '        version="1.0.4"\n'
+        f'        version="{safe_version}"\n'
         '        viewmodes="fullscreen">\n'
         f'    <tizen:application id="{safe_app_id}"\n'
         f'                       package="{safe_pkg}"\n'
